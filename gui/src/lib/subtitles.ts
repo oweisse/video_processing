@@ -20,6 +20,7 @@ export interface Cue {
   end: number;
   text: string;
   lang: "he" | "en" | "mixed" | "other";
+  timed?: boolean; // its times were set by hand: shown exactly so, not paced
   run?: string | null;
   edited?: boolean;
   flags?: string[];
@@ -44,6 +45,7 @@ export interface TimelineCue {
   clip: string;
   missing: boolean; // English/Hebrew track: no translation yet, the spoken text is shown
   stale: boolean; // the translation was made from an older version of the line
+  timed?: boolean; // its times were set by hand: shown exactly so, not paced
 }
 
 const GAP = 0.04;
@@ -102,7 +104,7 @@ export function timelineCues(clips: Clip[], docs: Record<string, SubtitleDoc | u
       const [text, missing] = itemText(cue, lang);
       items.push({
         start: start + (a - c.in_sec), end: start + (b - c.in_sec), text, cue: cue.id, source: c.source, clip: c.id,
-        missing, stale: lang !== "mixed" && !missing && isStale(cue, lang),
+        missing, stale: lang !== "mixed" && !missing && isStale(cue, lang), timed: !!cue.timed,
       });
     }
   }
@@ -121,11 +123,43 @@ export function timelineCues(clips: Clip[], docs: Record<string, SubtitleDoc | u
     }
     if (it.end - it.start >= MIN_CUE) out.push(it);
   }
+  pace(out, cuts(clips));
   for (const it of out) {
     it.start = r3(it.start);
     it.end = r3(it.end);
   }
   return out;
+}
+
+// Pacing (subs.py has the same rules): a line stays up at least MIN_SHOW; when the next
+// line follows within CHAIN_WITHIN, it stays until CHAIN_GAP before it; otherwise it
+// lingers LINGER after the speech. Never across a visible cut or past the end.
+export const MIN_SHOW = 1.0;
+export const CHAIN_WITHIN = 0.5;
+export const CHAIN_GAP = 0.08;
+export const LINGER = 0.4;
+
+function cuts(clips: Clip[]): number[] {
+  const o = owned(clips);
+  const out: number[] = [];
+  for (let k = 1; k < o.length; k++) {
+    const p = o[k - 1].clip, c = o[k].clip;
+    const sameShot = c.source === p.source && Math.abs(c.in_sec - p.out_sec) < 0.05 && !(c.transition_in?.sec);
+    if (!sameShot) out.push(o[k].a);
+  }
+  if (o.length) out.push(o[o.length - 1].b);
+  return out;
+}
+
+function pace(items: TimelineCue[], cutTimes: number[]) {
+  items.forEach((it, i) => {
+    if (it.timed) return; // timed by hand: keeps its end
+    const nxt = i + 1 < items.length ? items[i + 1].start : Infinity;
+    const cut = cutTimes.find((t) => t > it.end - 1e-6) ?? Infinity;
+    let want = Math.max(it.end, it.start + MIN_SHOW);
+    want = Math.max(want, nxt - it.end < CHAIN_WITHIN ? nxt - CHAIN_GAP : it.end + LINGER);
+    it.end = Math.max(it.end, Math.min(want, nxt - CHAIN_GAP, cut));
+  });
 }
 
 /** The item showing at time t (binary search over timelineCues' output). */
@@ -156,8 +190,11 @@ export function uncovered(coverage: [number, number][], start: number, end: numb
 }
 
 /** What a clip has: its cues' count and how far each translation got. */
-export function clipStatus(clip: Clip, doc: SubtitleDoc | undefined) {
-  const cues = (doc?.cues ?? []).filter((c) => c.end > clip.in_sec + 0.2 && c.start < clip.out_sec - 0.2);
+/** One clip's subtitle state. `only`: the cue ids the timeline shows in this clip (see
+ *  timelineCues), so a line running on from the clip before (a split shot) counts there,
+ *  as the Subtitles tab lists it, and not here too. */
+export function clipStatus(clip: Clip, doc: SubtitleDoc | undefined, only?: Set<string>) {
+  const cues = (doc?.cues ?? []).filter((c) => only ? only.has(c.id) : c.end > clip.in_sec + 0.2 && c.start < clip.out_sec - 0.2);
   const gap = uncovered(doc?.coverage ?? [], clip.in_sec, clip.out_sec).reduce((s, [a, b]) => s + b - a, 0);
   const lang = (l: "en" | "he") => {
     const need = cues.filter((c) => c.lang !== l);

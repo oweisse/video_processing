@@ -24,7 +24,8 @@
       });
   }
 
-  let { videos, current, time, marks, hearing, used, onseek, onrange, onpiece, onadd, onremove, onreorder, onversion }: {
+  let { videos, current, time, marks, hearing, used, onseek, onrange, onpiece, onadd, onremove, onreorder, onversion, single = false }: {
+    single?: boolean; // just the strips (one video's, under the full-window Source player): no header
     videos: Source[];
     current: string | null;
     time: number;
@@ -162,7 +163,8 @@
   }
 </script>
 
-<div class="strips card">
+<div class="strips card" class:single>
+  {#if !single}
   <div class="row head">
     <h3>Videos</h3>
     <span class="faint small">click a strip to look · drag along it to choose a clip · click a green bar to hear that version · drag a name to reorder</span>
@@ -181,6 +183,7 @@
     {/if}
     <button class="small" onclick={onadd}><Icon name="plus" size={12} /> Add videos…</button>
   </div>
+  {/if}
   {#each videos as v (v.id)}
     {@const view = viewOf(v)}
     <div class="video" class:on={v.id === current} class:over={over === v.id && dragging !== v.id}
@@ -193,6 +196,7 @@
         <span class="ellipsis fullname" title="{v.name}
 {v.path}">{ltr(v.name)}</span>
         <span class="faint small">{formatDuration(v.probe?.duration_sec)}{v.prep?.proxy ? "" : preparing.has(v.id) ? " · preparing…" : " · not prepared"}</span>
+        {#if !single}
         <span class="row actions">
           {#if videos[0]?.id !== v.id}
             <button class="link small" onclick={() => moveTo(v.id, null)} title="Show this video first">to top</button>
@@ -201,6 +205,7 @@
             <button class="link small" onclick={() => onremove(v.id)} title="Take this video off the list (it has no clips)">remove</button>
           {/if}
         </span>
+        {/if}
         {#if lengthOf(v)}
           {@const z = zoomFor(v)}
           <span class="row strip-zoom">
@@ -239,6 +244,7 @@
      sticks just below them (--pinned-h, set by the editor) */
   .strips { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; }
   .head { gap: 10px; position: sticky; top: var(--pinned-h, 0px); z-index: 3; margin: -8px -10px 0; padding: 8px 10px 4px; background: var(--bg-raised, var(--bg)); }
+  .strips.single { padding: 4px 6px; flex: none; }
   .strip-zoom { gap: 4px; align-items: center; margin-top: 2px; }
   .strip-zoom .mono { min-width: 38px; text-align: center; font-size: 11px; }
   .icon-btn { width: 20px; height: 18px; padding: 0; line-height: 1; font-size: 13px; }

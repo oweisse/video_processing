@@ -423,8 +423,8 @@ def test_subtitles_as_srt_files_and_tracks(fx, fx_probe, tmp_path):
     out = tmp_path / "subbed.mp4"
     _, result = E.run(write(tmp_path, proj), out)
     mixed = (tmp_path / "subbed.mixed.srt").read_text(encoding="utf-8")
-    assert "00:00:01,000 --> 00:00:02,500\nsecond line" in mixed
-    assert "00:00:04,000 --> 00:00:05,500\nשלום everyone" in mixed
+    assert "00:00:01,000 --> 00:00:02,900\nsecond line" in mixed
+    assert "00:00:04,000 --> 00:00:05,900\nשלום everyone" in mixed
     en = (tmp_path / "subbed.en.srt").read_text(encoding="utf-8")
     assert "Hello everyone" in en and "second line" in en          # English lines need no translation
     assert not (tmp_path / "subbed.he.srt").exists()                # asked as a track only

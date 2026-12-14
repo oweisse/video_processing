@@ -192,8 +192,8 @@
                       ondrop={(e) => dropVideos(e, b.label)}>
             <span class="ellipsis">{ltr(b.label)}</span><span class="faint">{b.count}</span></button></li>
         {/each}
-        <li><button class="new" class:drop={dropOn === "new"} onclick={() => (picked.ids.length ? (stitching = true) : go(["edit"]))}
-                    title={picked.ids.length ? "A new project with the selected videos" : "Create a project in Edit"}
+        <li><button class="new" class:drop={dropOn === "new"} onclick={() => (picked.ids.length > 1 ? (stitching = true) : go(["edit"]))}
+                    title={picked.ids.length > 1 ? "A new project with the selected videos" : "Create a project in Edit (select several videos first to start it with them)"}
                     ondragover={(e) => dragOver(e, "new")} ondragleave={() => (dropOn = dropOn === "new" ? null : dropOn)}
                     ondrop={(e) => dropVideos(e, null)}>＋ New project…</button></li>
         <li class="group">Files</li>

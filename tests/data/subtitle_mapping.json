@@ -99,6 +99,104 @@
      10
     ]
    ]
+  },
+  "p": {
+   "cues": [
+    {
+     "id": "p1",
+     "start": 1.0,
+     "end": 1.5,
+     "text": "short",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    },
+    {
+     "id": "p2",
+     "start": 1.8,
+     "end": 3.0,
+     "text": "follows closely",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    },
+    {
+     "id": "p3",
+     "start": 3.2,
+     "end": 4.0,
+     "text": "then a pause",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    },
+    {
+     "id": "p4",
+     "start": 6.0,
+     "end": 7.0,
+     "text": "before a cut",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    },
+    {
+     "id": "p5",
+     "start": 7.6,
+     "end": 7.9,
+     "text": "right at the cut",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    }
+   ],
+   "coverage": [
+    [
+     0,
+     8
+    ]
+   ]
+  },
+  "q": {
+   "cues": [
+    {
+     "id": "q1",
+     "start": 1.0,
+     "end": 2.0,
+     "text": "timed by hand, ends early",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {},
+     "timed": true
+    },
+    {
+     "id": "q2",
+     "start": 2.2,
+     "end": 3.0,
+     "text": "follows",
+     "lang": "en",
+     "run": null,
+     "edited": false,
+     "flags": [],
+     "tr": {}
+    }
+   ],
+   "coverage": [
+    [
+     0,
+     6
+    ]
+   ]
   }
  },
  "cases": [
@@ -126,19 +224,19 @@
    "expect": [
     [
      2.0,
-     4.0,
+     4.4,
      "שלום everyone",
      "c1"
     ],
     [
      10.0,
-     12.0,
+     12.4,
      "hello there",
      "c3"
     ],
     [
      13.0,
-     15.0,
+     15.4,
      "מה שלומכם",
      "c4"
     ]
@@ -168,7 +266,7 @@
    "expect": [
     [
      2.0,
-     4.0,
+     4.4,
      "Hello everyone",
      "c1",
      false,
@@ -176,7 +274,7 @@
     ],
     [
      10.0,
-     12.0,
+     12.4,
      "hello there",
      "c3",
      false,
@@ -184,7 +282,7 @@
     ],
     [
      13.0,
-     15.0,
+     15.4,
      "How are you",
      "c4",
      false,
@@ -206,7 +304,7 @@
    "expect": [
     [
      2.0,
-     4.0,
+     4.4,
      "שלום everyone",
      "c1",
      true,
@@ -236,13 +334,13 @@
    "expect": [
     [
      1.0,
-     3.0,
+     3.4,
      "hello there",
      "c3"
     ],
     [
      4.0,
-     6.0,
+     6.4,
      "מה שלומכם",
      "c4"
     ],
@@ -283,13 +381,13 @@
    "expect": [
     [
      1.0,
-     3.0,
+     3.4,
      "another video",
      "d1"
     ],
     [
      15.0,
-     17.0,
+     17.4,
      "hello there",
      "c3"
     ]
@@ -315,13 +413,13 @@
    "expect": [
     [
      1.0,
-     3.0,
+     3.4,
      "hello there",
      "c3"
     ],
     [
      4.0,
-     6.0,
+     6.4,
      "מה שלומכם",
      "c4"
     ]
@@ -357,7 +455,7 @@
    "expect": [
     [
      2.0,
-     4.0,
+     4.4,
      "שלום everyone",
      "c1"
     ],
@@ -369,9 +467,91 @@
     ],
     [
      12.25,
-     14.25,
+     14.65,
      "another video",
      "d1"
+    ]
+   ]
+  },
+  {
+   "name": "pacing: a short line, lines in a row, a pause, a cut, the end",
+   "clips": [
+    {
+     "id": "pa",
+     "source": "p",
+     "in_sec": 0,
+     "out_sec": 8
+    },
+    {
+     "id": "pb",
+     "source": "t",
+     "in_sec": 4,
+     "out_sec": 8
+    }
+   ],
+   "lang": "mixed",
+   "expect": [
+    [
+     1.0,
+     1.72,
+     "short",
+     "p1"
+    ],
+    [
+     1.8,
+     3.12,
+     "follows closely",
+     "p2"
+    ],
+    [
+     3.2,
+     4.4,
+     "then a pause",
+     "p3"
+    ],
+    [
+     6.0,
+     7.4,
+     "before a cut",
+     "p4"
+    ],
+    [
+     7.6,
+     8.0,
+     "right at the cut",
+     "p5"
+    ],
+    [
+     9.0,
+     11.4,
+     "another video",
+     "d1"
+    ]
+   ]
+  },
+  {
+   "name": "a line timed by hand keeps its end (no pacing)",
+   "clips": [
+    {
+     "id": "qa",
+     "source": "q",
+     "in_sec": 0,
+     "out_sec": 6
+    }
+   ],
+   "lang": "mixed",
+   "expect": [
+    [
+     1.0,
+     2.0,
+     "timed by hand, ends early",
+     "q1"
+    ],
+    [
+     2.2,
+     3.4,
+     "follows",
+     "q2"
     ]
    ]
   }

@@ -4,6 +4,22 @@
 
 **Added**
 
+- Subtitles are paced the way professional subtitles are, in the preview and in the
+  exported tracks (so in any player): a line stays up at least 1 s; when the next line
+  follows within 0.5 s it stays until about two frames before it (no blink of an empty
+  screen); otherwise it lingers 0.4 s after the speech. Never across a visible cut or past
+  the end. Worked out when lines are placed on the timeline (`subs.pace`, the same in
+  `lib/subtitles.ts`), so existing subtitles get it without being made again. A line
+  whose start or end you set by hand (the ⇤ ⇥ buttons) is shown exactly as you set it
+  (`timed` on the cue); a nudge with no room says why instead of doing nothing.
+- Edit: a full-window subtitle view for fixing subtitles while watching. ⛶ on the
+  Resulting video (or F) fills the window with the video and, under it, the line playing
+  now (Mixed, English and Hebrew, editable) between the lines before and after it.
+  Clicking into a box pauses the video and keeps that line in place while you type; Esc
+  or ⏎ leaves the box, Space plays on, ⌘⏎ saves and plays on. ↑/↓ go to the line
+  before/after, ←/→ step as usual, R plays the line again, ⌘K marks it looked at; Esc or
+  F closes the view. The Subtitles tab and this view share one set of line actions
+  (`edit/lineActions.svelte.ts`).
 - Subtitles tab: a line marked for a look (chunk edge, too fast, an out-of-date or
   doubtful translation…) gets a ✓ **Looked at** button (⌘K in its text) that clears the
   marks and accepts its translations as they are; with **Needs a look** on, **Mark all N
@@ -69,6 +85,22 @@
   minute (a few 2–3 s samples, two rounds at most, scored at ≤ 1080 lines). Suggests a smaller frame when
   a 4K picture is starved. Without a budget the export is unchanged (plus `--codec hevc` and
   `--height`).
+- The clip panel counts a clip's subtitle lines the way the Subtitles tab lists them: a
+  line running on from the clip before (a split shot) belongs to that clip. A clip whose
+  only "line" ran in from the one before no longer shows "1 line" with Generate again and
+  Delete subtitles; it shows "none yet" and Generate subtitles. An empty Subtitles list says
+  why (no subtitles in this clip yet, or nothing needs a look).
+- A subtitle job no longer locks the buttons of the clip next door: job stretches are
+  rounded out to whole seconds and reached up to a second into it. A clip is busy only when
+  a job covers a real part of it, so Create Hebrew only can be queued clip after clip.
+  And only the same kind of job blocks a button: Generate subtitles waits on transcribing,
+  Create/Update English or Hebrew on translating into that language; Delete subtitles on any.
+- The Source viewer fills the window too (⛶ on it, or F while it is the active viewer; Esc
+  or F closes it): a player for the original videos, with the video's strip of frames under
+  it to look and pick clips (click, drag for In–Out), and the usual In/Out and Add buttons.
+- Media's "＋ New project…" starts with the selected videos only when several are selected;
+  the one video still selected from last time no longer slips into a new project. The New
+  project dialog can leave a video out (✕), down to an empty project.
 
 **Changed**
 
@@ -357,6 +389,15 @@
 - Storage shows a Subtitles column, so the columns add up to "Added in all".
 - The jobs list shows subtitle jobs as `clean-audio-subtitles …`.
 - Memory use reads "unknown" instead of 0 when `ps` cannot list processes.
+
+**Fixed**
+
+- Edit: new subtitles did not appear until the page was reloaded once an earlier subtitle
+  job for the same video had finished (the editor could not tell the new job's end from
+  the old one's).
+- Edit: after playing one line (▶ on a line, R, ⌘P), going elsewhere left its stop
+  behind, so playback paused later for no visible reason. A jump now cancels it, and in
+  the full-window view R goes back to the line's start and plays on.
 
 ## 0.5.0
 

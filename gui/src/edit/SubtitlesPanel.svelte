@@ -2,15 +2,16 @@
   // The Subtitles tab (docs/subtitles-plan.md §7.4): every line the timeline shows, with
   // its spoken (mixed) text and its English and Hebrew versions, editable in place. Times
   // shown are the resulting video's; edits are saved per line, in the video's own time.
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { loadPref, savePref } from "../lib/prefs";
-  import { api, type SubtitleOp } from "../lib/api";
+  import type { SubtitleOp } from "../lib/api";
   import type { Clip } from "../lib/edit";
   import { place } from "../lib/edit";
-  import { reportError, toast } from "../lib/state.svelte";
-  import { FLAG_TEXT, isStale, timelineCues, type Cue, type TimelineCue } from "../lib/subtitles";
+  import { toast } from "../lib/state.svelte";
+  import { FLAG_TEXT, isStale, timelineCues, type TimelineCue } from "../lib/subtitles";
   import { formatClock } from "../lib/time";
   import { canUndo, edit, lookedOps, needsLook as needsLookAt, subs, undo } from "./subtitles.svelte";
+  import { cueOf, lineActions } from "./lineActions.svelte";
 
   let { clips, time, selected, sourceName, onseek, onplay }: {
     clips: Clip[];
@@ -27,7 +28,6 @@
   $effect(() => savePref("edit.subtitlesNeedsLook", needsLook));
 
   const items = $derived(timelineCues(clips, subs.docs, "mixed"));
-  const cueOf = (it: TimelineCue): Cue | undefined => subs.docs[it.source]?.cues.find((c) => c.id === it.cue);
   const placed = $derived(place(clips));
   const clipIndex = (id: string) => placed.findIndex((p) => p.clip.id === id);
   // "This clip" is the clip you selected, or, once the playhead moves into another clip
@@ -94,49 +94,9 @@
     if (v) jumpToNow();
   }
 
-  // ---------------------------------------------------------------- saving text
-  // Typing is saved 0.8 s after the last key; what is still waiting is saved when the
-  // box loses focus, when the tab closes (switching to Videos, leaving the editor) and
-  // when the page is left.
-  const timers = new Map<string, { timer: ReturnType<typeof setTimeout>; save: () => void }>();
-  function flush() {
-    for (const { timer, save } of [...timers.values()]) { clearTimeout(timer); save(); }
-  }
+  // ---------------------------------------------------------------- saving and line actions
+  const { flush, queueText, split, merge, remove, lookedAt, addAfter, nudge, update } = lineActions();
   onDestroy(flush);
-  function queueText(it: TimelineCue, lang: "mixed" | "en" | "he", text: string, now = false) {
-    const key = `${it.cue}:${lang}`;
-    clearTimeout(timers.get(key)?.timer);
-    timers.delete(key);
-    const save = () => {
-      timers.delete(key);
-      const c = cueOf(it);
-      if (!c) return;
-      const cur = lang === "mixed" ? c.text : c.tr?.[lang]?.text ?? "";
-      if (text.trim() === cur.trim()) return;
-      if (lang === "mixed" && !text.trim()) {
-        toast("A subtitle cannot be empty: use Delete to remove it", "error");
-        return;
-      }
-      void edit(it.source, [lang === "mixed" ? { op: "text", id: it.cue, text } :
-        text.trim() ? { op: "text", id: it.cue, lang, text } : { op: "clear_tr", id: it.cue, lang }], "a text edit");
-    };
-    if (now) save();
-    else timers.set(key, { timer: setTimeout(save, 800), save });
-  }
-
-  // ---------------------------------------------------------------- line actions
-  async function split(it: TimelineCue, ta: HTMLTextAreaElement | null) {
-    const at = ta ? ta.selectionStart : undefined;
-    if (ta) queueText(it, "mixed", ta.value, true);
-    await tick();
-    await edit(it.source, [{ op: "split", id: it.cue, ...(at ? { at_char: at } : {}) }], "a split");
-  }
-  const merge = (it: TimelineCue) => edit(it.source, [{ op: "merge", id: it.cue }], "a merge");
-  const remove = (it: TimelineCue) => edit(it.source, [{ op: "delete", id: it.cue }], "a delete");
-  function lookedAt(it: TimelineCue) {
-    const c = cueOf(it);
-    if (c) void edit(it.source, lookedOps(c), "looked at");
-  }
   // every line the list shows that still needs a look, per video (one undo step each)
   const toLook = $derived(rows.filter((it) => { const c = cueOf(it); return c && needsLookAt(c); }));
   async function lookedAtAll() {
@@ -148,33 +108,6 @@
     }
     for (const [source, ops] of bySource) await edit(source, ops, `looked at ${ops.length} line${ops.length === 1 ? "" : "s"}`);
   }
-  function addAfter(it: TimelineCue) {
-    const c = cueOf(it);
-    const doc = subs.docs[it.source];
-    if (!c || !doc) return;
-    const next = doc.cues.find((x) => x.start > c.start && x.id !== c.id);
-    const start = c.end + 0.1;
-    const end = Math.min(start + 2, next ? next.start - 0.05 : start + 2);
-    if (end - start < 0.3) return toast("No room after this line; shorten it or the next one first", "error");
-    void edit(it.source, [{ op: "add", start, end, text: "…" }], "an added line");
-  }
-  function nudge(it: TimelineCue, which: "start" | "end", by: number) {
-    const c = cueOf(it);
-    if (!c) return;
-    const ops: SubtitleOp[] = [{ op: "time", id: c.id, start: which === "start" ? c.start + by : c.start, end: which === "end" ? c.end + by : c.end }];
-    void edit(it.source, ops, "a timing change");
-  }
-  async function update(it: TimelineCue, lang: "en" | "he") {
-    const c = cueOf(it);
-    if (!c) return;
-    try {
-      await api.submit({ type: "subtitles_translate", source_id: it.source, to: lang, start_sec: c.start, duration_sec: Math.max(0.1, c.end - c.start), mode: "stale" });
-      toast(`Updating the ${lang === "en" ? "English" : "Hebrew"} line`);
-    } catch (e) {
-      reportError(e);
-    }
-  }
-
   // col: the column the box is in (for ⏎ to the next box); saveAs: the text it edits (a
   // line already in English shows its spoken text in the English column, and edits that)
   function keys(ev: KeyboardEvent, it: TimelineCue, col: "mixed" | "en" | "he", i: number, saveAs = col) {
@@ -293,6 +226,14 @@
           </div>
         {/if}
       {/each}
+      {#if !rows.length}
+        <p class="faint pad">
+          {#if needsLook}Nothing here needs a look.
+          {:else if scope === "clip" && shownClip}Clip {clipIndex(shownClip) + 1} has no subtitles yet. Select it and choose
+            <b>Generate subtitles…</b> under the timeline, or <b>Subtitles… → Generate for clips without subtitles</b> at the top.
+          {:else}No lines to show.{/if}
+        </p>
+      {/if}
     </div>
   {/if}
 </div>

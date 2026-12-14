@@ -52,7 +52,7 @@ def test_project_cues_and_srt(client, project, sid):
     he = client.get("/api/projects/Show/subtitles?lang=he", headers=H).json()
     assert he["items"][0]["missing"] is True and he["completeness"]["missing"] == 1
     srt = client.get("/api/projects/Show/subtitles.srt?lang=mixed", headers=H).text
-    assert "00:00:00,200 --> 00:00:01,700" in srt and "hello there" in srt
+    assert "00:00:00,200 --> 00:00:02,100" in srt and "hello there" in srt
     allc = client.get("/api/projects/Show/subtitles?lang=all", headers=H).json()["completeness"]
     assert set(allc) == {"mixed", "en", "he"}
 

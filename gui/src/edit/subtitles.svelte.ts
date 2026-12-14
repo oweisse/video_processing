@@ -104,7 +104,7 @@ export async function edit(sourceId: string, ops: SubtitleOp[], label = "edit", 
     if (!c) continue;
     if (o.op === "text" && (o.lang ?? "mixed") === "mixed") c.text = o.text;
     else if (o.op === "text" && o.lang && o.lang !== "mixed") c.tr = { ...(c.tr ?? {}), [o.lang]: { ...(c.tr?.[o.lang] ?? { src: "" }), text: o.text, edited: true, src: c.text.split(/\s+/).filter(Boolean).join(" ") } };
-    else if (o.op === "time") { c.start = o.start; c.end = o.end; }
+    else if (o.op === "time") { c.start = o.start; c.end = o.end; c.timed = true; }
   }
   try {
     const r = await api.editSubtitles(sourceId, ops);

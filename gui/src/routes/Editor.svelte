@@ -12,6 +12,7 @@
   import Modal from "../components/Modal.svelte";
   import StorageView from "../components/StorageView.svelte";
   import SubtitlesPanel from "../edit/SubtitlesPanel.svelte";
+  import SubtitleFocus from "../edit/SubtitleFocus.svelte";
   import GenerateSubtitles, { type Stretch as SubStretch } from "../edit/GenerateSubtitles.svelte";
   import SubtitlesSetup from "../edit/SubtitlesSetup.svelte";
   import NamesDialog from "../edit/NamesDialog.svelte";
@@ -235,10 +236,14 @@
     const loop = () => {
       pr.frame();
       syncSourceSound();
+      const before = time;
       time = pr.time;
-      if (playUntil !== null && (!pr.playing || time >= playUntil)) {
-        if (pr.playing) pr.pause();
-        playUntil = null;
+      // playing one line (▶ on a line, ⌘P): stop at its end, unless you went elsewhere
+      // meanwhile (a jump, not playback reaching it), which cancels the stop
+      if (playUntil !== null) {
+        const jumped = time < playFrom - 0.05 || time < before - 0.05 || time - before > 0.5;
+        if (!pr.playing || jumped) playUntil = null;
+        else if (time >= playUntil) { pr.pause(); playUntil = null; }
       }
       raf = requestAnimationFrame(loop);
     };
@@ -287,11 +292,37 @@
   const total = $derived(project ? editDuration(project.tracks.video) : 0);
   // ---------------------------------------------------------------- subtitles (docs/subtitles-plan.md §7)
   let playUntil: number | null = null;
+  let playFrom = 0;
   function playRange(from: number, to: number) {
     srcVideo?.pause();
     program?.seek(from);
+    playFrom = from;
     playUntil = to;
     void program?.play();
+  }
+  /** The full-window view's "again": back to the line's start, playing on from there. */
+  function playFromLine(from: number) {
+    srcVideo?.pause();
+    playUntil = null;
+    program?.seek(from);
+    void program?.play();
+  }
+  // The Resulting video filling the window, with the line playing now editable under it
+  // (F, or the ⛶ button; Esc or F closes it).
+  let review = $state(false);
+  // The Source viewer filling the window, its video's strip of frames under it: a player
+  // for the originals (⛶ on it, or F while it is the active viewer; Esc or F closes it).
+  let srcFull = $state(false);
+  function setSrcFull(on: boolean) {
+    srcFull = on;
+    if (on) { review = false; active = "source"; program?.pause(); }
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+  let focusBar = $state<ReturnType<typeof SubtitleFocus> | null>(null);
+  function setReview(on: boolean) {
+    review = on;
+    if (on) { srcFull = false; active = "program"; srcVideo?.pause(); }
+    (document.activeElement as HTMLElement | null)?.blur?.();
   }
   let lowerTab = $state<"videos" | "subtitles">(loadPref("edit.lowerTab", "videos"));
   $effect(() => savePref("edit.lowerTab", lowerTab));
@@ -306,7 +337,8 @@
   // while a subtitle job writes to a video of this project, show its work as it comes
   const subJobKey = $derived(store.jobs
     .filter((j) => j.type.startsWith("subtitles") && j.type !== "subtitles_setup" && project?.sources[j.meta?.source_id])
-    .map((j) => `${j.meta.source_id}:${j.state}:${j.progress?.processed_sec ?? ""}`).join("|"));
+    // the job's id too: a finished job must not look like an earlier one for the same video
+    .map((j) => `${j.meta.source_id}:${j.state}:${j.progress?.processed_sec ?? ""}:${j.id}`).join("|"));
   let lastSubKey = "";
   $effect(() => {
     const key = subJobKey;
@@ -324,11 +356,28 @@
   const subItems = $derived(project && subTrack !== "off" ? timelineCues(project.tracks.video, subtitles.docs, subTrack) : []);
   const laneItems = $derived(project ? timelineCues(project.tracks.video, subtitles.docs, subTrack === "off" ? "mixed" : subTrack) : []);
   const shownSub = $derived(cueAt(subItems, time));
-  const subStatus = (c: Clip) => clipStatus(c, subtitles.docs[c.source]);
+  // the lines each clip shows (a line running on across a cut belongs to the clip it starts in)
+  const clipLines = $derived.by(() => {
+    const m = new Map<string, Set<string>>();
+    for (const it of laneItems) m.set(it.clip, (m.get(it.clip) ?? new Set()).add(it.cue));
+    return m;
+  });
+  const subStatus = (c: Clip) => clipStatus(c, subtitles.docs[c.source], c.audio?.mute ? undefined : clipLines.get(c.id) ?? new Set());
   const withoutSubs = $derived(project ? project.tracks.video.filter((c) => !c.audio?.mute && !subStatus(c).covered).length : 0);
-  const subJobFor = (c: Clip) => store.jobs.find((j) => j.type.startsWith("subtitles") && j.type !== "subtitles_setup"
-    && (j.state === "queued" || j.state === "running") && j.meta?.source_id === c.source
-    && (j.meta?.start_sec == null || (j.meta.start_sec < c.out_sec && j.meta.start_sec + (j.meta.duration_sec ?? 1e9) > c.in_sec)));
+  // a job busy with this clip: its stretch covers a real part of it. Stretches are rounded
+  // out to whole seconds, so the job for the clip next door reaches up to a second into
+  // this one; that must not lock this clip's buttons (they queue another job).
+  // kind: only that kind of job ("subtitles" = transcribing; "en"/"he" = translating into
+  // it), so making subtitles can be queued while a translation runs and the other way round
+  const subJobFor = (c: Clip, kind?: "subtitles" | "en" | "he") => store.jobs.find((j) => {
+    if (!j.type.startsWith("subtitles") || j.type === "subtitles_setup") return false;
+    if (kind === "subtitles" && j.type !== "subtitles") return false;
+    if ((kind === "en" || kind === "he") && (j.type !== "subtitles_translate" || j.meta?.to !== kind)) return false;
+    if ((j.state !== "queued" && j.state !== "running") || j.meta?.source_id !== c.source) return false;
+    if (j.meta?.start_sec == null) return true;
+    const a = Number(j.meta.start_sec), b = a + Number(j.meta.duration_sec ?? 1e9);
+    return Math.min(b, c.out_sec) - Math.max(a, c.in_sec) > Math.min(1.5, (c.out_sec - c.in_sec) / 2);
+  });
   async function needSetup(what: "transcribe" | "translate") {
     const st = subtitles.setup ?? (await loadSetup());
     if (st && !st.ready[what]) {
@@ -921,7 +970,17 @@
     const key = ev.key.toLowerCase();
     const mod = ev.metaKey || ev.ctrlKey;
     let handled = true;
-    if (mod && key === "z") ev.shiftKey ? redoStep() : undoStep();
+    if (!mod && key === "f" && !ev.altKey) {
+      if (srcFull || (!review && active === "source")) setSrcFull(!srcFull);
+      else setReview(!review);
+    } else if (srcFull && key === "escape") setSrcFull(false);
+    else if (review && key === "escape") setReview(false);
+    else if (review && mod && key === "k") focusBar?.looked();
+    else if (review && !mod && (key === "arrowup" || key === "arrowdown")) {
+      const t = focusBar?.neighbour(key === "arrowup" ? -1 : 1);
+      if (t != null) program.seek(t);
+    } else if (review && !mod && key === "r") focusBar?.replay();
+    else if (mod && key === "z") ev.shiftKey ? redoStep() : undoStep();
     else if (mod) handled = false;
     else if (key === "escape" && soundMenu) soundMenu = null;
     // Esc or ⌥X: clear the marked In–Out stretch (⌥X is "clear in and out" in most editors)
@@ -1059,7 +1118,7 @@
       <button class="primary" disabled={!project.tracks.video.length} onclick={openExport}>Export…</button>
     </div>
 
-    <div class="pinned">
+    <div class="pinned" class:review={review || srcFull}>
     <div class="viewers" style:height="{viewersH}px">
       <!-- the marked stretch: its sound, cleaning it, adding it (prepared or not: the
            export reads the original; only the preview here needs the editing copy) -->
@@ -1085,9 +1144,11 @@
       <button class="small primary" onclick={() => addClip(false)} title=",">＋ Add to end</button>
       {/snippet}
       <!-- source viewer -->
-      <div class="card col viewer" class:active={active === "source"} onpointerdowncapture={() => (active = "source")}>
+      <div class="card col viewer" class:active={active === "source"} class:full={srcFull} onpointerdowncapture={() => (active = "source")}>
         <div class="row">
           <h3>Source</h3>
+          <button class="icon-btn" onclick={() => setSrcFull(!srcFull)}
+                  title={srcFull ? "Back to the editor (Esc or F)" : "Fill the window, with this video's strip under it (F)"}>{srcFull ? "✕" : "⛶"}</button>
           <select value={srcId} onchange={(e) => { selectSource((e.target as HTMLSelectElement).value); (e.target as HTMLSelectElement).blur(); }} class="grow">
             {#each sources as s (s.id)}<option value={s.id}>{ltr(s.name)}{s.prep?.proxy ? "" : " (not prepared)"}</option>{/each}
           </select>
@@ -1129,7 +1190,16 @@
             <span class="spacer"></span>
             {@render markControls()}
           </div>
-          <div class="faint tiny">Green under the slider = cleaned outputs. Clips there play their cleaned sound.</div>
+          {#if srcFull}
+            <VideoStrips single videos={[src]} current={srcId} time={srcTime}
+                         marks={markIn !== null ? { start: markIn, end: markOut ?? markIn } : null} used={usedVideos}
+                         onseek={(id, t) => seekSource(id, t)}
+                         onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
+                         {hearing} onpiece={pickVersion} onadd={() => {}} onremove={() => {}} onreorder={() => {}}
+                         onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
+          {:else}
+            <div class="faint tiny">Green under the slider = cleaned outputs. Clips there play their cleaned sound.</div>
+          {/if}
         {:else if src}
           <div class="prep col">
             <p class="dim">{ltr(src.name)} is not prepared yet, so it cannot play here. You can already pick clips
@@ -1159,8 +1229,11 @@
       </div>
 
       <!-- program viewer -->
-      <div class="card col viewer" class:active={active === "program"} onpointerdowncapture={() => (active = "program")}>
-        <div class="row"><h3>Resulting video</h3><span class="spacer"></span>
+      <div class="card col viewer" class:active={active === "program"} class:full={review} onpointerdowncapture={() => (active = "program")}>
+        <div class="row"><h3>Resulting video</h3>
+          <button class="icon-btn" onclick={() => setReview(!review)}
+                  title={review ? "Back to the editor (Esc or F)" : "Fill the window, with the line playing now editable under the video (F)"}>{review ? "✕" : "⛶"}</button>
+          <span class="spacer"></span>
           {#if playingClip}
             {@const pc = playingClip}
             <span class="small clip-time" title="The clip playing now: time into it / its length, and where that is in its video">
@@ -1196,6 +1269,11 @@
           <button class="small" onclick={() => program?.seek(0)} title="Home">⏮</button>
           <button class="small" onclick={() => { srcVideo?.pause(); program?.toggle(); }} title="Space">{playing ? "❚❚ Pause" : "▶ Play"}</button>
           <button class="small" onclick={() => commit((p) => (p.tracks.video = split(p.tracks.video, time)))} title="S">✂ Split</button>
+          {#if review}
+            <button class="small" onclick={() => { const t = focusBar?.neighbour(-1); if (t != null) program?.seek(t); }} title="The line before (↑)">↑ Line</button>
+            <button class="small" onclick={() => { const t = focusBar?.neighbour(1); if (t != null) program?.seek(t); }} title="The line after (↓)">↓ Line</button>
+            <button class="small" onclick={() => focusBar?.replay()} title="Play the line again (R)">↻ Again</button>
+          {/if}
           <span class="spacer"></span>
           {#if project.tracks.music.length}
             {@const duck = project.tracks.music_duck ?? { enabled: true, threshold_db: -35, ratio: 6, attack_ms: 20, release_ms: 600 }}
@@ -1208,6 +1286,11 @@
               : "The music stays at the same volume throughout, also in the exported video."}</span>
           {/if}
         </div>
+        {#if review}
+          <SubtitleFocus bind:this={focusBar} clips={project.tracks.video} {time}
+                         onseek={(t) => program?.seek(t)} onplay={(from) => playFromLine(from)}
+                         onpause={() => program?.pause()} onresume={() => void program?.play()} />
+        {/if}
       </div>
     </div>
     <div class="resize" role="separator" aria-orientation="horizontal" title="Drag to make the viewers bigger or smaller (double-click: default size)"
@@ -1332,19 +1415,19 @@
               {/each}
             {/if}</span>
           {#if !st.covered}
-            <button class="small" disabled={!!job || !sourceById(c.source)?.exists} onclick={() => generateFor(c, false)}>Generate subtitles…</button>
+            <button class="small" disabled={!!subJobFor(c, "subtitles") || !sourceById(c.source)?.exists} onclick={() => generateFor(c, false)}>Generate subtitles…</button>
           {/if}
           {#if st.cues}
             {#each [["en", "English"], ["he", "Hebrew"]] as const as [l, name] (l)}
               {@const s = st[l]}
               {#if s.stale}
-                <button class="small" disabled={!!job} onclick={() => translateClips([c], l, "stale")}>Update {name} ({s.stale})</button>
+                <button class="small" disabled={!!subJobFor(c, l)} onclick={() => translateClips([c], l, "stale")}>Update {name} ({s.stale})</button>
               {:else if s.done < s.of}
-                <button class="small" disabled={!!job} onclick={() => translateClips([c], l, "missing")}>Create {name} only</button>
+                <button class="small" disabled={!!subJobFor(c, l)} onclick={() => translateClips([c], l, "missing")}>Create {name} only</button>
               {/if}
             {/each}
             <button class="link small" onclick={() => (lowerTab = "subtitles")}>Edit…</button>
-            <button class="link small" disabled={!!job} onclick={() => generateFor(c, true)} title="Transcribe this clip again, e.g. with another model">Generate again…</button>
+            <button class="link small" disabled={!!subJobFor(c, "subtitles")} onclick={() => generateFor(c, true)} title="Transcribe this clip again, e.g. with another model">Generate again…</button>
             <button class="link small danger" disabled={!!job} onclick={() => deleteSubtitles(c)} title="Delete this clip's subtitle lines and their translations (the clip stays)">Delete subtitles…</button>
           {/if}
         </div>
@@ -1549,6 +1632,11 @@
   .sound-menu .sep { height: 1px; background: var(--border); margin: 4px 0; }
   .tiny { font-size: 11px; }
   .viewer.active { box-shadow: inset 0 0 0 1px var(--accent); }
+  /* the full-window subtitle view: the program viewer over everything, the video as big as fits */
+  .pinned.review { z-index: 45; }
+  .viewer.full { position: fixed; inset: 0; z-index: 45; border-radius: 0; padding: 12px 18px; gap: 8px;
+    background: var(--bg-raised); box-shadow: none; }
+  .viewer.full .stage { min-height: 200px; }
   /* the screen fills what height is left, keeping its shape */
   .stage { flex: 1; min-height: 60px; container-type: size; display: grid; place-items: center; }
   .screen { position: relative; background: #000; border-radius: var(--radius); overflow: hidden;

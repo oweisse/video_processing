@@ -214,6 +214,7 @@ def set_time(cues, cue_id, start, end, duration=None):
     if end - start < MIN_CUE:
         raise ValueError("A subtitle must last at least 0.3 s and not overlap its neighbours")
     cues[i]["start"], cues[i]["end"] = _round(start), _round(end)
+    cues[i]["timed"] = True      # timed by hand: shown exactly so, not paced
     return cues
 
 
@@ -589,6 +590,7 @@ def timeline_cues(clips, docs, lang="mixed"):
             text, missing = _item_text(cue, lang)
             items.append({"start": ta, "end": tb, "text": text, "cue": cue["id"],
                           "source": c["source"], "clip": c.get("id"), "missing": missing,
+                          "timed": bool(cue.get("timed")),
                           "stale": lang != "mixed" and not missing and is_stale(cue, lang)})
     items.sort(key=lambda it: it["start"])
     out = []
@@ -604,9 +606,49 @@ def timeline_cues(clips, docs, lang="mixed"):
                 out.pop()
         if it["end"] - it["start"] >= MIN_CUE:
             out.append(it)
+    pace(out, _cuts(clips))
     for it in out:
         it["start"], it["end"] = _round(it["start"]), _round(it["end"])
     return out
+
+
+# Pacing (how professional subtitles are timed): a line stays up at least MIN_SHOW; when
+# the next line follows within CHAIN_WITHIN, it stays until CHAIN_GAP before it (no blink of
+# an empty screen between them, yet the change is seen); otherwise it lingers LINGER after
+# the speech. Never across a visible cut: a line does not run on into another shot.
+MIN_SHOW = 1.0
+CHAIN_WITHIN = 0.5
+CHAIN_GAP = 0.08     # about two frames
+LINGER = 0.4
+
+
+def _cuts(clips):
+    """Timeline times where the picture changes shot: every join except a split shot's
+    (the same video carrying straight on), and the end."""
+    out = []
+    owned = _owned(clips)
+    for (p, _, _, _), (c, _, a, _) in zip(owned, owned[1:]):
+        same_shot = (c["source"] == p["source"] and abs(float(c["in_sec"]) - float(p["out_sec"])) < 0.05
+                     and not (c.get("transition_in") or {}).get("sec"))
+        if not same_shot:
+            out.append(a)
+    if owned:
+        out.append(owned[-1][3])     # the end of the video
+    return out
+
+
+def pace(items, cuts):
+    """Lengthen the ends of timeline items (sorted, not overlapping) by the pacing rules.
+    A line timed by hand keeps its end."""
+    for i, it in enumerate(items):
+        if it.get("timed"):
+            continue
+        nxt = items[i + 1]["start"] if i + 1 < len(items) else float("inf")
+        cut = next((t for t in cuts if t > it["end"] - 1e-6), float("inf"))
+        want = max(it["end"], it["start"] + MIN_SHOW)
+        want = max(want, nxt - CHAIN_GAP if nxt - it["end"] < CHAIN_WITHIN else it["end"] + LINGER)
+        it["end"] = max(it["end"], min(want, nxt - CHAIN_GAP, cut))
+    return items
 
 
 def completeness(clips, docs, lang="mixed"):

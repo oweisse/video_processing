@@ -93,7 +93,7 @@
       const p = await api.getProject(n);
       for (const r of rows) p.sources[r.source.id] = { path: r.source.path, probe: r.source.probe };
       p.tracks.video = clips;
-      p.canvas = canvas;
+      if (canvas) p.canvas = canvas;
       p.export = { ...p.export, level_clips: true };
       await api.saveProject(n, p);
       // The preview plays the editing copies.
@@ -117,7 +117,7 @@
 
 <div class="backdrop" role="presentation" onclick={onclose}></div>
 <div class="modal card" role="dialog" aria-label="New project">
-  <div class="row"><h2>New project with {rows.length} video{rows.length === 1 ? "" : "s"}</h2><span class="spacer"></span>
+  <div class="row"><h2>New project{rows.length ? ` with ${rows.length} video${rows.length === 1 ? "" : "s"}` : ""}</h2><span class="spacer"></span>
     <button class="icon ghost" aria-label="Close" onclick={onclose}><Icon name="x" /></button></div>
 
   <label class="col field">Name
@@ -138,7 +138,10 @@
           <span class="faint small">{c.all ? "cleaned" : c.some ? "partly cleaned" : "not cleaned"}</span>
           <button class="icon ghost" aria-label="Move up" disabled={i === 0} onclick={() => move(i, -1)}>↑</button>
           <button class="icon ghost" aria-label="Move down" disabled={i === rows.length - 1} onclick={() => move(i, 1)}>↓</button>
+          <button class="icon ghost" aria-label="Leave out" title="Leave this video out" onclick={() => rows.splice(i, 1)}>✕</button>
         </li>
+      {:else}
+        <li class="faint empty">No videos: add them to the project later, in Edit or from Media.</li>
       {/each}
     </ol>
   </div>
@@ -163,13 +166,13 @@
     {#if probing}
       <span class="faint">Reading the videos…</span>
     {:else}
-      <div>{startWith === "nothing" ? "A project with these videos, nothing on its timeline yet" : `${clips.length} clips · ${formatDuration(length)}${length < total - 1 ? ` of ${formatDuration(total)}` : ""}`}
+      <div>{startWith === "nothing" ? (rows.length ? "A project with these videos, nothing on its timeline yet" : "An empty project") : `${clips.length} clips · ${formatDuration(length)}${length < total - 1 ? ` of ${formatDuration(total)}` : ""}`}
         {#if canvas} · picture {canvas.width}×{canvas.height} at {canvas.fps} fps{/if}</div>
       {#each notes as n}<div class="faint">{n}</div>{/each}
       {#if unprepared.length}
         <div class="faint">{unprepared.length} video{unprepared.length > 1 ? "s are" : " is"} prepared for preview first (a light copy, made once).</div>
       {/if}
-      {#if startWith !== "nothing" && !clips.length}<div class="warn">Nothing to stitch: these videos have no cleaned pieces.</div>{/if}
+      {#if startWith !== "nothing" && !clips.length}<div class="warn">{rows.length ? "Nothing to stitch: these videos have no cleaned pieces." : "No videos to start with."}</div>{/if}
     {/if}
   </div>
 
@@ -194,6 +197,7 @@
     border-radius: var(--radius); cursor: grab;
   }
   .rows li.dragging { opacity: 0.5; }
+  .rows li.empty { cursor: default; padding: 8px 10px; }
   .n { width: 16px; text-align: right; }
   .name { flex: 1; min-width: 0; }
   .summary { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; background: var(--bg-sunken); border-radius: var(--radius); }
