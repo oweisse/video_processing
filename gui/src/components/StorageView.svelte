@@ -35,6 +35,22 @@
     }
   }
 
+  async function discardCheckpoints() {
+    const cpBytes = data?.totals.checkpoints ?? 0;
+    if (!data || !cpBytes) return;
+    if (!confirm(
+      `Discard saved revamp checkpoints (${formatBytes(cpBytes)})?\n\n` +
+      `Any playable partial HD videos you already have are kept, but they can no longer be resumed from where they left off. Unfinished crashed leftovers with no video are removed.`
+    )) return;
+    try {
+      const r = await api.discardCheckpoints(project);
+      toast(`Discarded checkpoints — freed ${formatBytes(r.freed)}`);
+      await load();
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
   const rows = $derived([...(data?.videos ?? [])].sort((a, b) => b.extra - a.extra));
 </script>
 
@@ -44,13 +60,16 @@
   {:else}
     <p class="dim small">Per video: the original file, and what this editor added for it. <b>Editing copies</b> are the
       light preview video, thumbnails and cached frames (remade when needed). <b>Tuning audio</b> is each tuning run's
-      candidate sound (blue stripes). <b>Rendered versions</b> are the cleaned videos (green stripes). <b>Subtitles</b> are
+      candidate sound (blue stripes). <b>Rendered versions</b> are the cleaned-audio videos (green stripes).
+      <b>Revamped HD</b> is restored HD video + side-by-side previews (purple stripes). <b>Checkpoints</b> are saved
+      partial-run blocks and Stage 1 frames kept so interrupted revamps can resume. <b>Subtitles</b> are
       the subtitle lines, their earlier versions and the recognizer's raw output.</p>
     <div class="scroll-x">
       <table>
         <thead>
           <tr><th>Video</th><th class="num">Original</th><th class="num">Editing copies</th><th class="num">Tuning audio</th>
-            <th class="num">Rendered versions</th><th class="num">Subtitles</th><th class="num">Added in all</th></tr>
+            <th class="num">Rendered versions</th><th class="num">Revamped HD</th><th class="num">Checkpoints</th>
+            <th class="num">Subtitles</th><th class="num">Added in all</th></tr>
         </thead>
         <tbody>
           {#each rows as r (r.id)}
@@ -60,6 +79,8 @@
               <td class="num">{r.editing ? formatBytes(r.editing) : "—"}</td>
               <td class="num">{r.tuning ? formatBytes(r.tuning) : "—"}<span class="faint small">{r.tunings ? ` · ${r.tunings} run${r.tunings > 1 ? "s" : ""}` : ""}</span></td>
               <td class="num">{r.rendered ? formatBytes(r.rendered) : "—"}<span class="faint small">{r.versions ? ` · ${r.versions}` : ""}</span></td>
+              <td class="num">{r.revamped ? formatBytes(r.revamped) : "—"}<span class="faint small">{r.revamps ? ` · ${r.revamps}` : ""}</span></td>
+              <td class="num">{r.checkpoints ? formatBytes(r.checkpoints) : "—"}<span class="faint small">{r.checkpoint_runs ? ` · ${r.checkpoint_runs}` : ""}</span></td>
               <td class="num">{r.subtitles ? formatBytes(r.subtitles) : "—"}</td>
               <td class="num strong">{r.extra ? formatBytes(r.extra) : "—"}</td>
             </tr>
@@ -72,6 +93,8 @@
             <td class="num">{formatBytes(data.totals.editing)}</td>
             <td class="num">{formatBytes(data.totals.tuning)}</td>
             <td class="num">{formatBytes(data.totals.rendered)}</td>
+            <td class="num">{formatBytes(data.totals.revamped ?? 0)}</td>
+            <td class="num">{formatBytes(data.totals.checkpoints ?? 0)}</td>
             <td class="num">{formatBytes(data.totals.subtitles)}</td>
             <td class="num strong">{formatBytes(data.totals.extra)}</td>
           </tr>
@@ -88,13 +111,19 @@
       {/if}
     </div>
     <div class="row small trash">
-      <span>In <code>_trash</code> (deleted versions and tuning runs, still on disk): <b>{formatBytes(data.trash)}</b></span>
+      <span>In <code>_trash</code> (deleted versions, revamps and tuning runs, still on disk): <b>{formatBytes(data.trash)}</b></span>
       <span class="spacer"></span>
       <button class="small" onclick={load} disabled={loading}>{loading ? "Measuring…" : "Measure again"}</button>
+      {#if (data.totals.checkpoints ?? 0) > 0}
+        <button class="small" onclick={discardCheckpoints}
+                title="Remove saved resume blocks & Stage 1 frames while keeping playable partial HD videos">
+          Discard checkpoints ({formatBytes(data.totals.checkpoints ?? 0)})…
+        </button>
+      {/if}
       <button class="small danger" disabled={!data.trash} onclick={emptyTrash}>Empty _trash…</button>
     </div>
-    <p class="faint small">Delete a rendered version from a clip's sound menu, its candidates page or Media; a tuning run
-      from its candidates page. Videos shared by several projects count in each.</p>
+    <p class="faint small">Delete a rendered version from a clip's sound menu, its candidates page or Media; a revamped HD
+      video by right-clicking its purple bar; a tuning run from its candidates page. Videos shared by several projects count in each.</p>
   {/if}
 </div>
 

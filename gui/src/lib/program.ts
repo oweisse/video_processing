@@ -12,6 +12,8 @@ import {
 
 export interface Resolver {
   proxy(sourceId: string): string;
+  /** Optional custom picture source for a clip (e.g. a revamped HD video); null falls back to proxy(). */
+  clipVideo?(clip: Clip): { url: string; offset: number } | null;
   /**
    * The clip's sound with `pre`/`post` seconds to spare around it. offset: media time at
    * clip.in_sec; seconds: how long the media behind the URL is (long media is streamed).
@@ -260,12 +262,19 @@ export class Program {
     return this.resolve.frameAt ? this.resolve.frameAt(p.index, t - p.start) : p.clip.frame;
   }
 
+  private videoOf(clip: Clip): { url: string; offset: number } {
+    const custom = this.resolve.clipVideo?.(clip);
+    if (custom) return custom;
+    return { url: this.resolve.proxy(clip.source), offset: clip.in_sec };
+  }
+
   /** Point a video at the clip showing at t; returns it. */
   private load(slot: number, p: Placed, t: number) {
     const v = this.videos[slot];
-    const url = this.resolve.proxy(p.clip.source);
-    if (!v.src.endsWith(url)) v.src = url;
-    const target = p.clip.in_sec + (t - p.start);
+    const { url, offset } = this.videoOf(p.clip);
+    const curAttr = v.getAttribute?.("src");
+    if (curAttr ? curAttr !== url : !v.src.endsWith(url)) v.src = url;
+    const target = Math.max(0, offset + (t - p.start));
     if (this.shown[slot] !== p.clip.id || Math.abs(v.currentTime - target) > 0.3) v.currentTime = target;
     this.shown[slot] = p.clip.id;
     showFrameOf(v, this.frameOf(p, t));
@@ -289,7 +298,8 @@ export class Program {
     }
     const v = this.videos[slot];
     showFrameOf(v, this.frameOf(p, t));
-    const target = p.clip.in_sec + (t - p.start);
+    const { offset } = this.videoOf(p.clip);
+    const target = Math.max(0, offset + (t - p.start));
     const drift = v.currentTime - target;
     if (playing) {
       if (v.paused) void v.play().catch(() => {});

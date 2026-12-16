@@ -140,6 +140,7 @@ def display(argv):
     names = {"video_audio_cleaner.cli": "clean-audio", "video_audio_cleaner.tune":
              "clean-audio-tune", "video_audio_cleaner.export": "clean-audio-export",
              "video_audio_cleaner.subtitles_cli": "clean-audio-subtitles",
+             "video_audio_cleaner.faces.revamp_cli": "revamp-video",
              "video_audio_cleaner.prep": "python -m video_audio_cleaner.prep"}
     if len(argv) > 2 and argv[1] == "-m" and argv[2] in names:
         argv = [names[argv[2]], *argv[3:]]
@@ -213,3 +214,39 @@ def translate_argv(output_dir, source_id, to, start=None, end=None, mode="missin
 def subtitles_setup_argv(what):
     args = ["setup", "--download", what, "--progress", "json"]
     return [PYTHON, "-m", "video_audio_cleaner.subtitles_cli", *args]
+
+
+# ------------------------------------------------------------------ video revamp (FlashVSR v1.1)
+def faces_python():
+    """Return the isolated `.venvs/faces` Python executable when present, else current Python."""
+    repo_root = Path(__file__).resolve().parents[2]
+    cand = repo_root / ".venvs" / "faces" / "bin" / "python"
+    return str(cand) if cand.is_file() else PYTHON
+
+
+def revamp_video_argv(source_path, output_dir, source_id, start_sec, duration_sec,
+                      preset="hq", stabilize=True, white_balance=True, crop_pillarbox=True,
+                      tag=None, block_sec=10.0, resume_run_id=None):
+    if preset not in ("hq", "fast"):
+        raise ValueError("Preset must be 'hq' or 'fast'")
+    if float(duration_sec) <= 0:
+        raise ValueError("Duration must be greater than zero")
+    bsec = max(5.0, min(60.0, float(block_sec)))
+    args = [
+        str(source_path),
+        "--output_dir", str(output_dir),
+        "--source_id", str(source_id),
+        "--start", seconds(start_sec),
+        "--duration", seconds(duration_sec),
+        "--preset", preset,
+        "--stabilize" if stabilize else "--no-stabilize",
+        "--white_balance" if white_balance else "--no-white_balance",
+        "--crop_pillarbox" if crop_pillarbox else "--no-crop_pillarbox",
+        "--block_sec", seconds(bsec),
+        "--progress", "json",
+    ]
+    if resume_run_id:
+        args += ["--resume_run_id", str(resume_run_id).strip()]
+    if tag:
+        args += ["--tag", str(tag).strip()]
+    return [faces_python(), "-m", "video_audio_cleaner.faces.revamp_cli", *args]

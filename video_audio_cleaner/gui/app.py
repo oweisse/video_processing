@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field
 
 from .. import export as export_mod, memory, prep, probe as probe_mod, tune
 from ..events import clean as json_safe
+from ..faces.revamp_checkpoint import DEFAULT_BLOCK_SEC, MAX_BLOCK_SEC, MIN_BLOCK_SEC, check_free_disk_space
+from ..faces.revamp_estimate import PRESETS as REVAMP_PRESETS, estimate_revamp
 from . import commands, library as library_mod, media, projects, settings
 from .jobs import JobQueue
 
@@ -64,6 +66,20 @@ class TuneRequest(BaseModel):
     source_kind: Literal["tape", "digital"]
     separate_music: bool = False
     remove_music: Optional[bool] = None
+
+
+class RevampVideoRequest(BaseModel):
+    type: Literal["revamp_video"]
+    source_id: str
+    start_sec: float = Field(0.0, ge=0)
+    duration_sec: Optional[float] = Field(None, gt=0)
+    preset: Literal["hq", "fast"] = "hq"
+    stabilize: bool = True
+    white_balance: bool = True
+    crop_pillarbox: bool = True
+    block_sec: float = Field(DEFAULT_BLOCK_SEC, ge=MIN_BLOCK_SEC, le=MAX_BLOCK_SEC)
+    resume_run_id: Optional[str] = None
+    tag: Optional[str] = None
 
 
 def _fmt_window(start, duration):
@@ -415,6 +431,22 @@ def create_app(output_dir=None, dialogs=None):
             shutil.rmtree(trash)
         return {"freed": freed}
 
+    @app.post("/api/storage/discard-checkpoints")
+    async def discard_revamp_checkpoints(project: Optional[str] = None):
+        """Delete saved revamp checkpoint files (Stage 1 frames & blocks) while keeping playable partial MP4s."""
+        from . import storage
+        if project and not projects.path(lib().output_dir, project).is_file():
+            raise HTTPException(404, "Unknown project")
+        active_revamp_jobs = [
+            j for j in queue.jobs.values()
+            if j.get("type") == "revamp_video" and j.get("state") in ("queued", "running")
+        ]
+        if active_revamp_jobs:
+            raise HTTPException(409, "A video revamp job is currently running; wait for it or cancel it first.")
+        res = await asyncio.to_thread(storage.discard_checkpoints, lib().output_dir, lib().get(), project)
+        lib().rescan()
+        return res
+
     @app.post("/api/outputs/{name}/rename")
     def rename_output(name: str, body: dict = Body(...)):
         """Change a cleaned version's label (the tag in its file name)."""
@@ -526,6 +558,46 @@ def create_app(output_dir=None, dialogs=None):
     @app.get("/api/cli/schema")
     def cli_schema():
         return commands.cli_schema()
+
+    @app.get("/api/video-revamp/estimate")
+    def revamp_estimate(
+        source_id: str,
+        start_sec: float = Query(0.0, ge=0),
+        duration_sec: float = Query(..., gt=0),
+        preset: Literal["hq", "fast"] = "hq",
+        block_sec: float = Query(DEFAULT_BLOCK_SEC, ge=MIN_BLOCK_SEC, le=MAX_BLOCK_SEC),
+    ):
+        src = _source(source_id)
+        probe = src.get("probe") or {}
+        vid = probe.get("video") or {}
+        fps = vid.get("fps")
+        total = probe.get("duration_sec")
+        dur = min(duration_sec, max(0.5, float(total) - start_sec)) if total else duration_sec
+        est = estimate_revamp(
+            dur, fps=fps, preset=preset, source_kind=src.get("source_kind"), block_sec=block_sec
+        )
+        disk_ok, free_gb, need_gb = check_free_disk_space(lib().output_dir, dur, preset)
+        return {
+            **est,
+            "disk_ok": disk_ok,
+            "free_disk_gb": free_gb,
+            "est_disk_gb": need_gb,
+            "presets": REVAMP_PRESETS,
+        }
+
+    @app.delete("/api/video-revamp/{revamp_id}")
+    def delete_revamp(revamp_id: str):
+        item = lib().revamp(revamp_id)
+        if item is None:
+            raise HTTPException(404, "Unknown revamped video")
+        src_dir = Path(item["dir"])
+        trash_root = lib().output_dir / "_trash" / "_video_revamp"
+        trash_root.mkdir(parents=True, exist_ok=True)
+        dest = trash_root / f"{src_dir.name}-{int(time.time())}"
+        if src_dir.is_dir():
+            shutil.move(str(src_dir), str(dest))
+        lib().rescan()
+        return {"ok": True, "trash": str(dest)}
 
     # -------------------------------------------------------------- jobs
     def _source(source_id):
@@ -686,6 +758,72 @@ def create_app(output_dir=None, dialogs=None):
                          "ivrit": "Download the Hebrew-tuned speech model",
                          "translate": "Download the translation model"}[what]
                 meta = {"what": what, "memory_gb": 0.5}
+            elif kind == "revamp_video":
+                req = RevampVideoRequest(**body)
+                source = _source(req.source_id)
+                probe = source.get("probe") or {}
+                fps = (probe.get("video") or {}).get("fps")
+                resume_id = (req.resume_run_id or "").strip() or None
+                start_sec = req.start_sec
+                duration_sec = req.duration_sec
+                preset = req.preset
+                stabilize = req.stabilize
+                white_balance = req.white_balance
+                crop_pillarbox = req.crop_pillarbox
+                block_sec = req.block_sec
+                tag = (req.tag or "").strip() or None
+                completed_dur = 0.0
+                if resume_id:
+                    existing = lib().revamp(resume_id)
+                    if existing is None:
+                        raise HTTPException(404, f"Unknown revamp to resume: {resume_id}")
+                    if not existing.get("resumable"):
+                        raise HTTPException(409, "This revamp has no saved checkpoint to resume.")
+                    start_sec = float(existing["start_sec"])
+                    duration_sec = float(existing.get("requested_duration_sec") or existing["duration_sec"])
+                    preset = existing.get("preset") or preset
+                    stabilize = bool(existing.get("stabilize", True))
+                    white_balance = bool(existing.get("white_balance", True))
+                    crop_pillarbox = bool(existing.get("crop_pillarbox", True))
+                    block_sec = float(existing.get("block_sec") or block_sec)
+                    tag = existing.get("tag") or tag
+                    completed_dur = float(existing.get("duration_sec") or 0.0)
+                if not duration_sec or duration_sec <= 0:
+                    raise HTTPException(400, "duration_sec must be greater than zero")
+                rem_dur = max(0.5, duration_sec - completed_dur) if resume_id else duration_sec
+                est = estimate_revamp(
+                    rem_dur, fps=fps, preset=preset,
+                    source_kind=source.get("source_kind"), block_sec=block_sec,
+                )
+                argv = commands.revamp_video_argv(
+                    source["path"], out_dir, source["id"], start_sec, duration_sec,
+                    preset=preset, stabilize=stabilize, white_balance=white_balance,
+                    crop_pillarbox=crop_pillarbox, tag=tag,
+                    block_sec=block_sec, resume_run_id=resume_id,
+                )
+                bits = [_fmt_window(start_sec, duration_sec), est["preset_label"]]
+                if stabilize:
+                    bits.append("stabilized")
+                if tag:
+                    bits.append(tag)
+                prefix = "Resume revamp" if resume_id else "Revamp video"
+                title = f"{prefix} {source['name']} " + " · ".join(bits)
+                meta = {
+                    "source_id": source["id"],
+                    "type": "revamp_video",
+                    "start_sec": start_sec,
+                    "duration_sec": duration_sec,
+                    "preset": preset,
+                    "stabilize": stabilize,
+                    "white_balance": white_balance,
+                    "crop_pillarbox": crop_pillarbox,
+                    "block_sec": block_sec,
+                    "resume_run_id": resume_id,
+                    "tag": tag,
+                    "est_seconds": est["est_seconds"],
+                    "est_label": est["est_label"],
+                    "memory_gb": est["memory_gb"],
+                }
             elif kind in ("export", "export_estimate"):
                 name = body.get("project") or ""
                 path = projects.path(out_dir, name)

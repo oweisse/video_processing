@@ -351,13 +351,14 @@ def picture_runs(project):
     Returns [{"source", "in_sec", "out_sec", "clips": [indices]}]."""
     runs = []
     for i, (c, _, _) in enumerate(clips(project)):
+        vfile = (c.get("video") or {}).get("file") or None
         last = runs[-1] if runs else None
-        if (last and last["source"] == c["source"] and not transition(c)
-                and abs(last["out_sec"] - float(c["in_sec"])) < 0.001):
+        if (last and last["source"] == c["source"] and last.get("video_file") == vfile
+                and not transition(c) and abs(last["out_sec"] - float(c["in_sec"])) < 0.001):
             last["out_sec"] = float(c["out_sec"])
             last["clips"].append(i)
         else:
-            runs.append({"source": c["source"], "in_sec": float(c["in_sec"]),
+            runs.append({"source": c["source"], "video_file": vfile, "in_sec": float(c["in_sec"]),
                          "out_sec": float(c["out_sec"]), "clips": [i]})
     return runs
 
@@ -380,6 +381,8 @@ def plan(project, keyframe_at=ffmpeg_utils.probe_keyframe_at_or_before):
         reasons.append("crossfades need re-encoding")
     if any(c.get("video_filters") for c, _, _ in cs):
         reasons.append("visual edits need re-encoding")
+    if any((c.get("video") or {}).get("file") for c, _, _ in cs):
+        reasons.append("revamped video clips need re-encoding")
     if any(framing(c) for c, _, _ in cs):
         reasons.append("zoomed clips need re-encoding")
     different = format_difference(videos)
@@ -650,13 +653,20 @@ def video_graph(project, inputs, cv):
     w, h, fps = cv["width"], cv["height"], cv["fps"]
     for i, (c, _, length) in enumerate(cs):
         glide = zoom_glide(cs[i - 1][0] if i else None, c)
-        idx = inputs.add(source_of(project, c)["path"], float(c["in_sec"]), length)
-        used[i] = idx
-        steps = ["setpts=PTS-STARTPTS"]
-        if _deinterlace(project, c):
-            steps.append("bwdif=mode=send_frame")
-        if abs(sar((source_of(project, c).get("probe") or {}).get("video")) - 1) > 0.001:
-            steps += ["scale=trunc(iw*sar/2)*2:ih", "setsar=1"]
+        v_ov = c.get("video") or {}
+        if v_ov.get("file"):
+            v_offset = max(0.0, float(c["in_sec"]) - float(v_ov.get("start_sec") or 0.0))
+            idx = inputs.add(v_ov["file"], v_offset, length)
+            # Keep audio orthogonal: audio_graph reads the clip's own audio (original or cleaned).
+            steps = ["setpts=PTS-STARTPTS"]
+        else:
+            idx = inputs.add(source_of(project, c)["path"], float(c["in_sec"]), length)
+            used[i] = idx
+            steps = ["setpts=PTS-STARTPTS"]
+            if _deinterlace(project, c):
+                steps.append("bwdif=mode=send_frame")
+            if abs(sar((source_of(project, c).get("probe") or {}).get("video")) - 1) > 0.001:
+                steps += ["scale=trunc(iw*sar/2)*2:ih", "setsar=1"]
         f = framing(c)
         if glide:
             v = (source_of(project, c).get("probe") or {}).get("video") or {}

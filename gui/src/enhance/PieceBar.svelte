@@ -4,20 +4,23 @@
   // it. With a player (`onseek`), a click moves the playhead and a drag marks a span
   // (`onrange`), showing the frame under the mouse as it goes; without one, a click opens the whole video at that
   // moment and a drag starts a new clean of that range.
-  import { media, type Source } from "../lib/api";
+  import { api, media, type Source, type VideoRevamp } from "../lib/api";
   import Filmstrip from "../components/Filmstrip.svelte";
   import { href, links } from "../lib/router.svelte";
   import { deleteVersion, renameVersion } from "../media/versions";
+  import { revampLabel } from "../lib/edit";
   import { formatClock } from "../lib/time";
   import { pieces, versionName, type Piece } from "../media/pieces";
   import { newCleanHref, pieceHref } from "./nav";
 
   let {
-    source, current = null, strip = 34, time = null, selection = null, onseek, onrange,
-    compact = false, openPieces = true, onpiece, tunedLane = !compact, pending = [], view = null, onversion,
+    source, current = null, currentRevamp = null, strip = 34, time = null, selection = null, onseek, onrange,
+    compact = false, openPieces = true, onpiece, onrevamp, onrevampcompare, onrevampresume, onrevampdelete, tunedLane = !compact,
+    pending = [], pendingRevamps = [], view = null, onversion,
   }: {
     source: Source;
     current?: string | null;
+    currentRevamp?: string | null;
     strip?: number;
     time?: number | null;
     selection?: { start: number; end: number } | null;
@@ -26,35 +29,56 @@
     compact?: boolean; // no lane labels and no tuned lane (rows of several videos)
     openPieces?: boolean; // false: a click on a piece moves the playhead like anywhere else
     onpiece?: (p: Piece, t: number) => void; // a click (not a drag) on a piece; the parent decides whether to seek
+    onrevamp?: (r: VideoRevamp, t: number) => void; // single-click on a purple bar: re-selects its exact stretch & version
+    onrevampcompare?: (r: VideoRevamp) => void; // double-click or right-click Compare on a purple bar
+    onrevampresume?: (r: VideoRevamp) => void; // resume a partial revamped stretch from its checkpoint
+    onrevampdelete?: (revampId: string) => void; // deleted from right-click menu
     tunedLane?: boolean; // show tuned windows (their candidates) under the cleaned lane
     pending?: { start: number; end: number; label: string }[]; // cleans queued or running
+    pendingRevamps?: { start: number; end: number; label: string }[]; // video revamps queued or running
     view?: { start: number; end: number } | null; // zoomed in: the stretch shown (else the whole video)
     /** A version was renamed (to {file, path}) or deleted (null) from its right-click menu. */
     onversion?: (oldFile: string, now: { file: string; path: string } | null) => void;
   } = $props();
-  let hovered = $state<Piece | null>(null);
-  // Right-click on a green bar (a rendered version): compare, rename, delete.
-  let menu = $state<{ p: Piece; x: number; y: number } | null>(null);
+  let hovered = $state<{ start: number; end: number; label: string; detail: string } | null>(null);
+  // Right-click on a green bar (audio version) or purple bar (revamped video).
+  let menu = $state<{ kind: "output"; p: Piece; x: number; y: number } | { kind: "revamp"; r: VideoRevamp; x: number; y: number } | null>(null);
   // Found from what is under the mouse, so it works whatever element gets the event.
   function context(ev: MouseEvent) {
-    const block = document.elementsFromPoint(ev.clientX, ev.clientY)
-      .find((el) => el instanceof HTMLElement && el.matches(".block.output") && bar?.contains(el)) as HTMLElement | undefined;
+    const els = document.elementsFromPoint(ev.clientX, ev.clientY);
+    const revBlock = els.find((el) => el instanceof HTMLElement && el.matches(".block.revamp") && bar?.contains(el)) as HTMLElement | undefined;
+    if (revBlock) {
+      const r = (source.revamps ?? []).find((x) => x.id === revBlock.dataset.revamp);
+      if (r) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        drag = null;
+        menu = { kind: "revamp", r, x: ev.clientX, y: ev.clientY };
+        return;
+      }
+    }
+    const block = els.find((el) => el instanceof HTMLElement && el.matches(".block.output") && bar?.contains(el)) as HTMLElement | undefined;
     const p = block ? list.find((x) => x.key === block.dataset.key) : null;
     if (!p || p.kind !== "output") return;
     ev.preventDefault();
     ev.stopPropagation();
     drag = null;
-    menu = { p, x: ev.clientX, y: ev.clientY };
+    menu = { kind: "output", p, x: ev.clientX, y: ev.clientY };
   }
 
   const list = $derived(pieces(source));
-  const total = $derived(source.probe?.duration_sec ?? Math.max(1, ...list.map((p) => p.end)));
+  const revampList = $derived(
+    [...(source.revamps ?? [])]
+      .filter((r) => r.exists)
+      .sort((a, b) => a.start_sec - b.start_sec || (b.created ?? "").localeCompare(a.created ?? "")),
+  );
+  const total = $derived(source.probe?.duration_sec ?? Math.max(1, ...list.map((p) => p.end), ...revampList.map((r) => r.end_sec)));
   // The stretch drawn across the bar.
   const v0 = $derived(view ? Math.max(0, view.start) : 0);
   const v1 = $derived(view ? Math.min(total, Math.max(view.end, v0 + 0.5)) : total);
 
   // Stack overlapping pieces of one lane into rows.
-  function lane(items: Piece[]) {
+  function lane<T extends { start: number; end: number }>(items: T[]) {
     const ends: number[] = [];
     return items.map((p) => {
       let row = ends.findIndex((e) => e <= p.start + 0.01);
@@ -68,12 +92,21 @@
   const seen = (p: { start: number; end: number }) => !compact || (p.end >= v0 && p.start <= v1);
   const cleaned = $derived(lane(list.filter((p) => p.kind === "output" && seen(p))));
   const tuned = $derived(lane(list.filter((p) => p.kind === "tuned" && seen(p))));
+  const revampsPacked = $derived(
+    lane(
+      revampList
+        .map((r) => ({ start: r.start_sec, end: r.end_sec, r }))
+        .filter(seen),
+    ),
+  );
   const pendingShown = $derived(pending.filter(seen));
+  const pendingRevampsShown = $derived(pendingRevamps.filter(seen));
   const rows = (l: { row: number }[]) => Math.max(compact ? 0 : 1, ...l.map((x) => x.row + 1));
+  const revampRows = $derived(revampsPacked.length ? Math.max(...revampsPacked.map((x) => x.row + 1)) : 0);
   const ROW = $derived(compact ? 15 : 11); // compact rows (Edit) carry readable version names
 
   let bar: HTMLDivElement;
-  let drag = $state<{ a: number; b: number; x: number; moved: boolean; range: boolean; link: string | null; piece: string | null } | null>(null);
+  let drag = $state<{ a: number; b: number; x: number; moved: boolean; range: boolean; link: string | null; piece: string | null; revamp: string | null } | null>(null);
   const at = (ev: PointerEvent) => {
     const r = bar.getBoundingClientRect();
     return Math.max(0, Math.min(total, v0 + ((ev.clientX - r.left) / r.width) * (v1 - v0)));
@@ -82,27 +115,34 @@
     // Only the main button seeks and drags; a right-click opens a version's menu (context()).
     if (ev.button !== 0) return;
     // With a player a drag may start on a piece; a click on one still opens it (in up()).
+    const revEl = (ev.target as HTMLElement).closest("[data-revamp]") as HTMLElement | null;
+    const revamp = revEl?.dataset.revamp ?? null;
     const block = (ev.target as HTMLElement).closest("a");
     const link = openPieces ? (block?.getAttribute("href") ?? null) : null;
     const piece = block?.dataset.key ?? null;
     if (link && !onseek) return;
     bar.setPointerCapture(ev.pointerId);
     const t = at(ev);
-    drag = { a: t, b: t, x: ev.clientX, moved: false, range: true, link, piece };
-    if (!(piece && onpiece)) onseek?.(t);
+    drag = { a: t, b: t, x: ev.clientX, moved: false, range: true, link, piece, revamp };
+    if (!(piece && onpiece) && !(revamp && onrevamp)) onseek?.(t);
   }
   function move(ev: PointerEvent) {
     if (!drag) return;
     drag.b = at(ev);
     if (Math.abs(ev.clientX - drag.x) > 3) drag.moved = true;
-    if (drag.moved || !(drag.piece && onpiece)) onseek?.(drag.b);
+    if (drag.moved || (!(drag.piece && onpiece) && !(drag.revamp && onrevamp))) onseek?.(drag.b);
   }
   function up() {
     if (!drag) return;
-    const { range, moved, link, piece } = drag;
+    const { range, moved, link, piece, revamp } = drag;
     const a = Math.min(drag.a, drag.b), b = Math.max(drag.a, drag.b);
     drag = null;
     if (!range) return;
+    if (!moved && revamp && onrevamp) {
+      const r = revampList.find((x) => x.id === revamp);
+      if (r) onrevamp(r, a);
+      return;
+    }
     if (!moved && link) {
       location.hash = link;
       return;
@@ -142,7 +182,7 @@
   });
 </script>
 
-{#if menu && menu.p.kind === "output"}
+{#if menu && menu.kind === "output" && menu.p.kind === "output"}
   {@const o = menu.p.output}
   <div class="vmenu-backdrop" role="presentation" onpointerdown={() => (menu = null)} oncontextmenu={(e) => { e.preventDefault(); menu = null; }}></div>
   <div class="vmenu card col" role="menu" style="left:{Math.min(menu.x, innerWidth - 230)}px;top:{Math.min(menu.y, innerHeight - 140)}px">
@@ -152,12 +192,35 @@
     <button class="item" role="menuitem" onclick={async () => { const v = o; menu = null; const r = await renameVersion(v); if (r) onversion?.(v.file, r); }}>Rename…</button>
     <button class="item danger" role="menuitem" onclick={async () => { const v = o; menu = null; if (await deleteVersion(v)) onversion?.(v.file, null); }}>Delete…</button>
   </div>
+{:else if menu && menu.kind === "revamp"}
+  {@const r = menu.r}
+  <div class="vmenu-backdrop" role="presentation" onpointerdown={() => (menu = null)} oncontextmenu={(e) => { e.preventDefault(); menu = null; }}></div>
+  <div class="vmenu card col" role="menu" style="left:{Math.min(menu.x, innerWidth - 240)}px;top:{Math.min(menu.y, innerHeight - 140)}px">
+    <div class="faint tiny ellipsis" title={r.id}>HD · {revampLabel(r)} ({r.width}×{r.height})</div>
+    {#if r.resumable && onrevampresume}
+      <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; onrevampresume(target); }}>
+        Resume to finish ({formatClock(r.start_sec, false)}–{formatClock(r.requested_end_sec ?? r.end_sec, false)})…
+      </button>
+    {/if}
+    <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; onrevamp?.(target, target.start_sec); }}>Select stretch ({formatClock(r.start_sec, false)}–{formatClock(r.end_sec, false)})</button>
+    <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; (onrevampcompare ?? ((x) => onrevamp?.(x, x.start_sec)))(target); }}>Compare side-by-side…</button>
+    <button class="item danger" role="menuitem" onclick={async () => {
+      const target = r;
+      menu = null;
+      if (!confirm(`Delete revamped HD video (${revampLabel(target)}, ${formatClock(target.start_sec, false)}–${formatClock(target.end_sec, false)})?\n\nIt moves to _trash and any clips using it switch back to the original video.`)) return;
+      await api.deleteRevamp(target.id);
+      onrevampdelete?.(target.id);
+    }}>Delete revamp…</button>
+  </div>
 {/if}
 
 <div class="piecebar" class:compact>
   {#if !compact}
     <div class="labels">
       <span style="height:{strip}px">Picture</span>
+      {#if revampRows || pendingRevampsShown.length}
+        <span style="height:{(revampRows + (pendingRevampsShown.length ? 1 : 0)) * ROW + 4}px">Revamped</span>
+      {/if}
       <span style="height:{rows(cleaned) * ROW + 4}px">Cleaned</span>
       <span style="height:{rows(tuned) * ROW + 4}px">Tuned</span>
     </div>
@@ -174,6 +237,35 @@
         <div class="span" style={box(shown.start, shown.end)}></div>
       {/if}
     </div>
+    {#if revampRows || pendingRevampsShown.length}
+    <div class="lane" style="height:{(revampRows + (pendingRevampsShown.length ? 1 : 0)) * ROW + 4}px">
+      {#each pendingRevampsShown as job, k (k)}
+        <div class="block pending-revamp" title="{job.label}: revamping…"
+             style="{blockStyle(job.start, job.end)};top:{revampRows * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
+             style:font-size={compact ? "10px" : null}>{job.label}</div>
+      {/each}
+      {#each revampsPacked as { p: item, row } (item.r.id)}
+        {@const r = item.r}
+        {@const isPartial = r.status === "partial"}
+        {@const lbl = `${formatClock(r.start_sec, false)}–${formatClock(r.end_sec, false)}`}
+        {@const det = `HD · ${revampLabel(r)} (${r.width}×${r.height})`}
+        {#if isPartial && (r.requested_end_sec ?? r.end_sec) > r.end_sec + 0.5}
+          <div class="block revamp-rem"
+               style="{blockStyle(r.end_sec, r.requested_end_sec!)};top:{row * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
+               title="Remaining unfinished portion of partial revamp — right-click the bar to Resume"></div>
+        {/if}
+        <div class="block revamp" class:partial={isPartial} class:on={r.id === currentRevamp} data-revamp={r.id} role="button" tabindex="-1"
+             style="{blockStyle(r.start_sec, r.end_sec)};top:{row * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
+             style:font-size={compact ? "10px" : null}
+             ondblclick={(e) => { e.stopPropagation(); onrevampcompare?.(r); }}
+             onpointerenter={() => (hovered = { start: r.start_sec, end: r.end_sec, label: lbl, detail: det })}
+             onpointerleave={() => (hovered = null)}
+             title="{det}{r.resumable ? ' · right-click to Resume remaining blocks' : ''} · click to select · double-click to compare side-by-side">
+          HD · {revampLabel(r)}
+        </div>
+      {/each}
+    </div>
+    {/if}
     {#if rows(cleaned) || pendingShown.length}
     <div class="lane" style="height:{(rows(cleaned) + (pendingShown.length ? 1 : 0)) * ROW + 4}px">
       {#each pendingShown as job, k (k)}
@@ -246,10 +338,17 @@
   }
   .block:hover { opacity: 1; text-decoration: none; }
   .block.output { background: var(--b-color); }
+  .block.revamp { background: #9b72f2; color: #fff; font-weight: 500; }
+  .block.revamp.partial { background: linear-gradient(90deg, #9b72f2 0%, #b785f7 82%, #e0a458 100%); border-right: 2px dashed var(--warn); }
+  .block.revamp-rem { background: rgb(155 114 242 / 0.16); border: 1px dashed rgb(224 164 88 / 0.75); pointer-events: none; opacity: 0.85; }
   .block.tuned { background: var(--accent); color: #fff; }
   .block.pending {
     background: repeating-linear-gradient(135deg, var(--b-color) 0 6px, transparent 6px 12px);
     border: 1px solid var(--b-color); color: var(--text); opacity: 0.9; pointer-events: none;
+  }
+  .block.pending-revamp {
+    background: repeating-linear-gradient(135deg, #9b72f2 0 6px, transparent 6px 12px);
+    border: 1px solid #9b72f2; color: var(--text); opacity: 0.92; pointer-events: none;
   }
   .block.on { opacity: 1; outline: 2px solid var(--select); outline-offset: 0; z-index: 1; }
   .range {

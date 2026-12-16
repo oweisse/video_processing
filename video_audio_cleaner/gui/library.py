@@ -138,7 +138,7 @@ def scan(output_dir, extra_sources=()):
         if path not in sources:
             exists = os.path.exists(path)
             sources[path] = {"id": path_id(path), "path": path, "name": Path(path).name,
-                             "exists": exists, "outputs": [], "plans": []}
+                             "exists": exists, "outputs": [], "plans": [], "revamps": []}
         return sources[path]
 
     with_sidecar = set()
@@ -180,11 +180,41 @@ def scan(output_dir, extra_sources=()):
         plan = _load_json(plan_path)
         if isinstance(plan, dict) and plan.get("source"):
             source_for(plan["source"])["plans"].append(_plan_summary(plan_path, plan))
+    for manifest_path in sorted((output_dir / "_video_revamp").glob("*/manifest.json")):
+        rec = _load_json(manifest_path)
+        if not isinstance(rec, dict) or not rec.get("source_path"):
+            continue
+        restored = Path(rec.get("restored_path") or "")
+        if not restored.is_file():
+            continue
+        ba = Path(rec.get("before_after_path") or "")
+        run_dir = manifest_path.parent
+        status = rec.get("status") or "complete"
+        resumable = (
+            status == "partial"
+            and bool(rec.get("resumable", True))
+            and (run_dir / "checkpoint.json").is_file()
+            and (run_dir / "s1" / "clean_1x.mov").is_file()
+        )
+        item = {
+            **rec,
+            "status": status,
+            "resumable": resumable,
+            "requested_duration_sec": rec.get("requested_duration_sec") or rec.get("duration_sec"),
+            "requested_end_sec": rec.get("requested_end_sec") or rec.get("end_sec"),
+            "block_sec": rec.get("block_sec") or 10.0,
+            "manifest": str(manifest_path),
+            "dir": str(run_dir),
+            "exists": True,
+            "has_before_after": ba.is_file(),
+        }
+        source_for(rec["source_path"])["revamps"].append(item)
     for path in extra_sources:
         source_for(path)
 
     for s in sources.values():
         s["outputs"].sort(key=lambda o: (o["window"] or {}).get("actual_start_sec") or 0)
+        s["revamps"].sort(key=lambda r: r.get("created") or "", reverse=True)
         kinds = [p["source_kind"] for p in s["plans"]]
         kinds += [o["params"].get("source") for o in s["outputs"] if o["params"].get("source")]
         s["source_kind"] = kinds[-1] if kinds else None
@@ -327,6 +357,13 @@ class Library:
             for p in s["plans"]:
                 if p["path"] == plan_path:
                     return p
+        return None
+
+    def revamp(self, revamp_id):
+        for s in self.get()["sources"]:
+            for r in s.get("revamps") or []:
+                if r.get("id") == revamp_id:
+                    return r
         return None
 
     def allowed(self, path):

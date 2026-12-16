@@ -27,6 +27,8 @@
     onselect,
     onchange,
     onsound,
+    revampCountOf,
+    onpicture,
     subtitles = [],
     ccOf,
     onsubtitle,
@@ -46,6 +48,10 @@
     onchange: (clips: Clip[], music: MusicClip[]) => void;
     /** The sound badge of a clip was clicked: choose its version there. */
     onsound?: (clipId: string, anchor: DOMRect) => void;
+    /** Number of revamped HD versions covering this clip. */
+    revampCountOf?: (clip: Clip) => number;
+    /** The HD picture badge of a clip was clicked: open side-by-side compare & switcher. */
+    onpicture?: (clipId: string) => void;
     /** Subtitle lines on the timeline's clock (docs/subtitles-plan.md §7.3). */
     subtitles?: TimelineCue[];
     /** A clip's subtitles, for its CC chip. */
@@ -239,6 +245,7 @@
     <div class="track video" role="presentation" onpointerdown={startSeek}>
       {#each placed as p (p.clip.id)}
         {@const c = p.clip}
+        {@const nRev = revampCountOf?.(c) ?? (c.video?.file ? 1 : 0)}
         <div
           class="clip"
           class:sel={selected?.kind === "clip" && selected.id === c.id}
@@ -263,6 +270,20 @@
                   onclick={(e) => { e.stopPropagation(); onselect({ kind: "clip", id: c.id }); onsound?.(c.id, (e.currentTarget as HTMLElement).getBoundingClientRect()); }}>
             {#if c.audio?.mute}🔇 muted{:else if !c.audio?.file}⚠ original sound{:else}🔊 {outOf(c) ? versionName(outOf(c)!) : (c.audio.output ?? "cleaned")}{#if outOf(c) && versionSettings(outOf(c)!)}<span class="dim"> · {versionSettings(outOf(c)!)}</span>{/if}{/if} ▾
           </button>
+          {#if c.video?.file || nRev > 0}
+            <button
+              class="hd-badge"
+              class:avail={!c.video?.file}
+              style:right="4px"
+              onpointerdown={(e) => e.stopPropagation()}
+              onclick={(e) => { e.stopPropagation(); onselect({ kind: "clip", id: c.id }); onpicture?.(c.id); }}
+              title={c.video?.file
+                ? `Revamped HD (${c.video.label ?? "FlashVSR v1.1"})${nRev > 1 ? ` · ${nRev} versions` : ""} · click to compare or switch`
+                : `${nRev} revamped HD version${nRev > 1 ? "s" : ""} available for this clip · click to compare & switch`}
+            >
+              {c.video?.file ? (nRev > 1 ? `HD (${nRev})` : "HD") : `HD? (${nRev})`}
+            </button>
+          {/if}
           {#if ccOf && p.length * pps > 90}
             {@const cc = ccOf(c)}
             {@const done = (l: "en" | "he") => cc[l].of > 0 && cc[l].done === cc[l].of && !cc[l].stale}
@@ -352,6 +373,15 @@
   }
   .cc.none { background: var(--bg-header); color: var(--text-faint); font-weight: 400; }
   .cc.warn { background: var(--warn); }
+  .hd-badge {
+    position: absolute; top: 24px; z-index: 2; padding: 0 5px; min-height: 15px; border-radius: 3px;
+    font-size: 10px; font-weight: 700; line-height: 15px; cursor: pointer; border: none;
+    background: #9b72f2; color: #fff; letter-spacing: 0.02em;
+  }
+  .hd-badge.avail {
+    background: rgb(25 20 40 / 0.85); color: #c9afff; border: 1px dashed #9b72f2;
+  }
+  .hd-badge:hover { filter: brightness(1.18); }
   .clip, .mclip {
     position: absolute; top: 5px; bottom: 5px; border-radius: 5px; overflow: hidden; cursor: grab;
     border: 1px solid var(--b-color); background: color-mix(in srgb, var(--b-color) 18%, var(--bg-raised));

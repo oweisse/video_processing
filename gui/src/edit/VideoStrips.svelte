@@ -2,7 +2,7 @@
   // Every video of this timeline as a strip of frames with its cleaned stretches: click to
   // look at a moment in the Source viewer, drag to choose a clip
   // (docs/stitch-and-size-budget-plan.md, "pick clips").
-  import type { Source } from "../lib/api";
+  import type { Source, VideoRevamp } from "../lib/api";
   import { ltr } from "../lib/bidi";
   import { formatDuration } from "../lib/time";
   import Icon from "../components/Icon.svelte";
@@ -23,15 +23,31 @@
                  label: `${j.state === "running" ? "cleaning" : "waiting to clean"} ${formatClock(start, false)}–${formatClock(start + length, false)}` };
       });
   }
+  function pendingRevampsFor(id: string) {
+    return store.jobs
+      .filter((j) => j.type === "revamp_video" && (j.state === "queued" || j.state === "running") && j.meta?.source_id === id)
+      .map((j) => {
+        const start = Number(j.meta?.start_sec ?? 0);
+        const length = Number(j.meta?.duration_sec ?? 0) || 10;
+        const pct = j.progress?.total_sec ? ` ${Math.min(99, Math.round((100 * j.progress.processed_sec) / j.progress.total_sec))}%` : "";
+        return { start, end: start + length,
+                 label: `${j.state === "running" ? `revamping${pct}` : "waiting to revamp"} ${formatClock(start, false)}–${formatClock(start + length, false)}` };
+      });
+  }
 
-  let { videos, current, time, marks, hearing, used, onseek, onrange, onpiece, onadd, onremove, onreorder, onversion, single = false }: {
+  let { videos, current, time, marks, hearing, selectedRevamp = null, used, onseek, onrange, onpiece, onrevamp, onrevampcompare, onrevampresume, onrevampdelete, onadd, onremove, onreorder, onversion, single = false }: {
     single?: boolean; // just the strips (one video's, under the full-window Source player): no header
     videos: Source[];
     current: string | null;
     time: number;
     marks: { start: number; end: number } | null;
     hearing: string | null; // the cleaned output heard in the Source viewer
+    selectedRevamp?: string | null;
     onpiece: (id: string, p: Piece, t: number) => void;
+    onrevamp?: (id: string, r: VideoRevamp, t: number) => void;
+    onrevampcompare?: (id: string, r: VideoRevamp) => void;
+    onrevampresume?: (r: VideoRevamp) => void;
+    onrevampdelete?: (revampId: string) => void;
     used: Set<string>; // videos with clips on the timeline (cannot be removed)
     onseek: (id: string, t: number) => void;
     onrange: (id: string, start: number, end: number) => void;
@@ -75,17 +91,41 @@
     followed = time;   // this jump of the playhead is the user's, not playback's
   }
   function setZoom(z: number) {
-    zoom = clampZoom(z);
+    const nextZ = clampZoom(z);
+    for (const v of videos) {
+      const d = lengthOf(v);
+      if (!d) continue;
+      if (nextZ <= 1.001) {
+        delete centres[v.id];
+        continue;
+      }
+      const prevZ = zoomFor(v);
+      const w = viewOf(v) ?? { start: 0, end: d };
+      if (nextZ > prevZ && v.id === current && time !== null && Number.isFinite(time) && time >= w.start && time <= w.end) {
+        centres[v.id] = time;
+      }
+    }
+    zoom = nextZ;
     for (const k of Object.keys(zooms)) delete zooms[k];
   }
-  /** One strip, keeping the moment at `frac` of its width (default the middle) in place. */
+  /** One strip: zooming in centers on the red playhead when it is in the strip; otherwise keeps `frac` in place. */
   function zoomStrip(v: Source, z: number, frac = 0.5) {
     const d = lengthOf(v);
     if (!d) return;
+    const prevZ = zoomFor(v);
+    const nextZ = clampZoom(z);
     const w = viewOf(v) ?? { start: 0, end: d };
+    zooms[v.id] = nextZ;
+    if (nextZ <= 1.001) {
+      delete centres[v.id];
+      return;
+    }
+    if (nextZ > prevZ && v.id === current && time !== null && Number.isFinite(time) && time >= w.start && time <= w.end) {
+      centres[v.id] = time;
+      return;
+    }
     const under = w.start + frac * (w.end - w.start);
-    zooms[v.id] = clampZoom(z);
-    const span = d / zooms[v.id];
+    const span = d / nextZ;
     centres[v.id] = under - frac * span + span / 2;
   }
   // The strip of the video being looked at follows its playhead when it moves out of the
@@ -167,7 +207,7 @@
   {#if !single}
   <div class="row head">
     <h3>Videos</h3>
-    <span class="faint small">click a strip to look · drag along it to choose a clip · click a green bar to hear that version · drag a name to reorder</span>
+    <span class="faint small">click a strip to look · drag to choose a clip · click a purple bar to re-select a revamped stretch · click a green bar for cleaned sound</span>
     <span class="spacer"></span>
     <label class="row small zoom" title="Zoom every strip; a strip's own − / + zooms just that one; a sideways scroll (or ⇧-scroll) on a strip pans it">
       Zoom
@@ -228,8 +268,13 @@
         {/if}
         <PieceBar source={v} compact openPieces={false} strip={52} {view}
                   current={v.id === current && hearing ? outputKey(hearing) : null}
-                  tunedLane pending={pendingFor(v.id)}
+                  currentRevamp={v.id === current ? selectedRevamp : null}
+                  tunedLane pending={pendingFor(v.id)} pendingRevamps={pendingRevampsFor(v.id)}
                   onpiece={(p, t) => onpiece(v.id, p, t)}
+                  onrevamp={(r, t) => onrevamp?.(v.id, r, t)}
+                  onrevampcompare={(r) => onrevampcompare?.(v.id, r)}
+                  {onrevampresume}
+                  {onrevampdelete}
                   time={v.id === current ? time : null} selection={v.id === current ? marks : null}
                   onseek={(t) => { pin(v); onseek(v.id, t); }} onrange={(a, b) => { pin(v); onrange(v.id, a, b); }} {onversion} />
       </div>

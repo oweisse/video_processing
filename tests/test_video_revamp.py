@@ -1,0 +1,313 @@
+"""Tests for FlashVSR v1.1 video revamp backend: estimation, library scan, API, and export."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from video_audio_cleaner import export as export_mod
+from video_audio_cleaner.faces.revamp_checkpoint import (
+    block_video_path,
+    check_free_disk_space,
+    contiguous_completed_prefix,
+    load_checkpoint,
+    plan_checkpoint_blocks,
+    write_json_atomic,
+)
+from video_audio_cleaner.faces.revamp_estimate import estimate_revamp
+from video_audio_cleaner.gui import commands, library as library_mod
+from video_audio_cleaner.gui.app import create_app
+
+
+def test_revamp_estimate_scales_with_duration_and_preset():
+    hq = estimate_revamp(15.0, fps=30.0, preset="hq", source_kind="tape")
+    fast = estimate_revamp(15.0, fps=30.0, preset="fast", source_kind="tape")
+    assert hq["est_frames"] == 375
+    assert fast["est_frames"] == 375
+    assert hq["est_seconds"] > fast["est_seconds"]
+    assert hq["memory_gb"] > fast["memory_gb"]
+    assert "min" in hq["est_label"]
+
+
+def test_revamp_commands_argv_and_display():
+    argv = commands.revamp_video_argv(
+        "/tmp/tape.mp4", "/tmp/out", "src123", 636.0, 15.0,
+        preset="hq", stabilize=True, white_balance=True, tag="ring",
+    )
+    assert "-m" in argv and "video_audio_cleaner.faces.revamp_cli" in argv
+    assert "--stabilize" in argv and "--white_balance" in argv and "--tag" in argv
+    disp = commands.display(argv)
+    assert disp.startswith("revamp-video ")
+    assert "--progress" not in disp
+
+
+def test_library_scan_discovers_video_revamps_and_api_estimate(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VAC_GUI_SETTINGS", str(tmp_path / "settings.json"))
+    src = tmp_path / "wedding.mp4"
+    src.write_bytes(b"fake-video-bytes")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    # Register source in extra_sources & create a fake revamp manifest
+    lib = library_mod.Library(out_dir)
+    lib.gui_dir.mkdir(parents=True, exist_ok=True)
+    (lib.gui_dir / "sources.json").write_text(json.dumps([str(src)]), encoding="utf-8")
+
+    run_dir = out_dir / "_video_revamp" / "revamp_test_1"
+    run_dir.mkdir(parents=True)
+    restored = run_dir / "restored.mp4"
+    ba = run_dir / "before_after.mp4"
+    restored.write_bytes(b"restored")
+    ba.write_bytes(b"ba")
+    manifest = {
+        "id": "revamp_test_1",
+        "source_id": library_mod.path_id(str(src)),
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 636.0,
+        "duration_sec": 15.0,
+        "end_sec": 651.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "stabilize": True,
+        "white_balance": True,
+        "tag": "ring",
+        "created": "2026-12-16T10:00:00+00:00",
+        "restored_path": str(restored),
+        "before_after_path": str(ba),
+        "has_audio": True,
+        "width": 1568,
+        "height": 1216,
+        "size": 8,
+        "elapsed_sec": 680.0,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    data = lib.rescan()
+    assert len(data["sources"]) == 1
+    revamps = data["sources"][0]["revamps"]
+    assert len(revamps) == 1
+    assert revamps[0]["id"] == "revamp_test_1"
+    assert revamps[0]["has_before_after"] is True
+    assert lib.allowed(str(restored)) is True
+    assert lib.allowed(str(ba)) is True
+
+    app = create_app(output_dir=str(out_dir))
+    with TestClient(app) as client:
+        sid = data["sources"][0]["id"]
+        r = client.get(
+            f"/api/video-revamp/estimate?source_id={sid}&start_sec=10&duration_sec=15&preset=hq",
+            headers={"x-vac": "1"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["est_seconds"] > 60
+        assert "presets" in body
+
+        prev = client.post(
+            "/api/jobs/preview",
+            json={"type": "revamp_video", "source_id": sid, "start_sec": 10, "duration_sec": 15, "preset": "fast"},
+            headers={"x-vac": "1"},
+        )
+        assert prev.status_code == 200
+        assert "revamp-video" in prev.json()["display"]
+
+        # Delete revamp moves it cleanly to _trash
+        dl = client.delete("/api/video-revamp/revamp_test_1", headers={"x-vac": "1"})
+        assert dl.status_code == 200
+        assert not run_dir.exists()
+
+
+def test_export_plan_and_video_graph_orthogonal_clip_video_and_audio(tmp_path: Path):
+    src = tmp_path / "tape.mp4"
+    rev = tmp_path / "restored.mp4"
+    aud = tmp_path / "cleaned.mp4"
+    for p in (src, rev, aud):
+        p.write_bytes(b"0")
+
+    project = {
+        "schema": 1,
+        "name": "test",
+        "canvas": {"width": 1280, "height": 720, "fps": 25.0},
+        "sources": {
+            "s1": {
+                "path": str(src),
+                "probe": {"video": {"width": 1280, "height": 720, "fps": 25.0, "sar": 1.0, "field_order": "progressive"}},
+            }
+        },
+        "tracks": {
+            "video": [
+                {
+                    "id": "c1",
+                    "source": "s1",
+                    "in_sec": 638.0,
+                    "out_sec": 648.0,
+                    "audio": {"file": str(aud), "start_sec": 636.0, "duration_sec": 15.0},
+                    "video": {"file": str(rev), "revamp_id": "r1", "start_sec": 636.0, "duration_sec": 15.0},
+                }
+            ],
+            "music": [],
+        },
+    }
+
+    pl = export_mod.plan(project, keyframe_at=lambda _p, t: t)
+    assert pl["mode"] == "encode"
+    assert any("revamped video" in r for r in pl["reasons"])
+
+    inputs = export_mod.Inputs()
+    vchains, used = export_mod.video_graph(project, inputs, project["canvas"])
+    # Video input reads from restored.mp4 at offset 638 - 636 = 2.0s, and leaves `used` empty for orthogonal audio
+    assert str(rev) in inputs.args
+    assert "2.000000" in inputs.args
+    assert 0 not in used
+    achains, _ = export_mod.audio_graph(project, inputs, video_inputs=used)
+    assert str(aud) in inputs.args
+    assert len(vchains) >= 2 and len(achains) >= 1
+
+
+def test_plan_checkpoint_blocks_scene_aware_and_intra_scene_preroll():
+    # Scene 0: 150 frames (6s, fits in 1 block); Scene 1: 750 frames (30s -> 3 blocks of 250f at 10s target)
+    scene_ids = [0] * 150 + [1] * 750
+    blocks = plan_checkpoint_blocks(scene_ids, fps=25.0, block_sec=10.0)
+    assert len(blocks) == 4
+    # Exact contiguous non-overlapping ownership of all 900 frames
+    assert blocks[0].start_frame == 0 and blocks[-1].end_frame == 900
+    for a, b in zip(blocks, blocks[1:]):
+        assert a.end_frame == b.start_frame
+    # Scene 0 (single block) has zero preroll / overlap
+    assert blocks[0].preroll == 0 and blocks[0].crossfade_in == 0 and blocks[0].tail_overlap == 0
+    # Scene 1 block 0 starts at scene cut -> preroll=0, tail_overlap=4
+    assert blocks[1].preroll == 0 and blocks[1].crossfade_in == 0 and blocks[1].tail_overlap == 4
+    # Scene 1 middle block -> preroll=32, crossfade_in=4, tail_overlap=4
+    assert blocks[2].preroll == 32 and blocks[2].crossfade_in == 4 and blocks[2].tail_overlap == 4
+    assert blocks[2].infer_start == blocks[2].start_frame - 32
+    assert blocks[2].infer_end == blocks[2].end_frame + 4
+    # Scene 1 final block -> preroll=32, crossfade_in=4, tail_overlap=0
+    assert blocks[3].preroll == 32 and blocks[3].crossfade_in == 4 and blocks[3].tail_overlap == 0
+
+
+def test_contiguous_completed_prefix_and_atomic_checkpoint(tmp_path: Path):
+    blocks = plan_checkpoint_blocks([0] * 750, fps=25.0, block_sec=10.0)
+    assert len(blocks) == 3
+    # Write block 0 and block 2 (skipping block 1) -> contiguous prefix must stop at 1!
+    for idx in (0, 2):
+        p = block_video_path(tmp_path, idx)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"mp4bytes")
+    write_json_atomic(tmp_path / "checkpoint.json", {"completed_blocks": [0, 2]})
+    cp = load_checkpoint(tmp_path)
+    assert cp is not None and cp["completed_blocks"] == [0, 2]
+    pref_b, pref_f, paths = contiguous_completed_prefix(tmp_path, blocks, cp["completed_blocks"])
+    assert pref_b == 1
+    assert pref_f == blocks[0].owned_frames
+    assert len(paths) == 1
+
+    ok, free_gb, need_gb = check_free_disk_space(tmp_path, 60.0, "hq")
+    assert free_gb > 0 and need_gb > 1.0 and isinstance(ok, bool)
+
+
+def test_partial_revamp_discovery_and_resume_preview(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VAC_GUI_SETTINGS", str(tmp_path / "settings.json"))
+    src = tmp_path / "ceremony.mp4"
+    src.write_bytes(b"fake-video")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    lib = library_mod.Library(out_dir)
+    lib.gui_dir.mkdir(parents=True, exist_ok=True)
+    (lib.gui_dir / "sources.json").write_text(json.dumps([str(src)]), encoding="utf-8")
+
+    run_dir = out_dir / "_video_revamp" / "revamp_partial_1"
+    (run_dir / "s1").mkdir(parents=True)
+    restored = run_dir / "restored.mp4"
+    ba = run_dir / "before_after.mp4"
+    restored.write_bytes(b"partial-mp4")
+    ba.write_bytes(b"partial-ba")
+    (run_dir / "s1" / "clean_1x.mov").write_bytes(b"prores")
+    (run_dir / "checkpoint.json").write_text(json.dumps({"completed_blocks": [0]}), encoding="utf-8")
+
+    sid = library_mod.path_id(str(src))
+    manifest = {
+        "id": "revamp_partial_1",
+        "source_id": sid,
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 600.0,
+        "duration_sec": 10.0,
+        "end_sec": 610.0,
+        "requested_duration_sec": 42.0,
+        "requested_end_sec": 642.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "stabilize": True,
+        "white_balance": True,
+        "crop_pillarbox": True,
+        "block_sec": 10.0,
+        "status": "partial",
+        "resumable": True,
+        "completed_blocks": 1,
+        "total_blocks": 5,
+        "tag": "ceremony",
+        "created": "2026-12-16T12:00:00+00:00",
+        "restored_path": str(restored),
+        "before_after_path": str(ba),
+        "has_audio": True,
+        "width": 1568,
+        "height": 1216,
+        "size": 11,
+        "elapsed_sec": 340.0,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    app = create_app(output_dir=str(out_dir))
+    with TestClient(app) as client:
+        lib_data = client.get("/api/library", headers={"x-vac": "1"}).json()
+        rev = lib_data["sources"][0]["revamps"][0]
+        assert rev["status"] == "partial"
+        assert rev["resumable"] is True
+        assert rev["requested_duration_sec"] == 42.0
+
+        est = client.get(
+            f"/api/video-revamp/estimate?source_id={sid}&start_sec=600&duration_sec=42&preset=hq&block_sec=15",
+            headers={"x-vac": "1"},
+        ).json()
+        assert est["block_sec"] == 15.0
+        assert est["est_blocks"] == 3
+        assert "disk_ok" in est and "free_disk_gb" in est
+
+        prev = client.post(
+            "/api/jobs/preview",
+            json={"type": "revamp_video", "source_id": sid, "resume_run_id": "revamp_partial_1"},
+            headers={"x-vac": "1"},
+        )
+        assert prev.status_code == 200
+        disp = prev.json()["display"]
+        assert "--resume_run_id revamp_partial_1" in disp
+        assert "--duration 42" in disp
+        assert "--block_sec 10" in disp
+
+        # Storage reports both revamped HD deliverables AND checkpoint bytes separately
+        (run_dir / "blocks").mkdir()
+        (run_dir / "blocks" / "block_0000.mp4").write_bytes(b"x" * 2048)
+        st = client.get("/api/storage", headers={"x-vac": "1"}).json()
+        row = st["videos"][0]
+        assert row["revamps"] == 1
+        assert row["revamped"] > 0
+        assert row["checkpoints"] >= 2048
+        assert row["checkpoint_runs"] == 1
+        assert st["totals"]["checkpoints"] == row["checkpoints"]
+
+        # Discarding checkpoints frees blocks & clean_1x while keeping playable partial MP4s intact
+        dc = client.post("/api/storage/discard-checkpoints", headers={"x-vac": "1"})
+        assert dc.status_code == 200
+        assert dc.json()["freed"] >= 2048
+        assert restored.is_file() and ba.is_file()
+        assert not (run_dir / "blocks").exists()
+        assert not (run_dir / "s1" / "clean_1x.mov").exists()
+        st2 = client.get("/api/storage", headers={"x-vac": "1"}).json()
+        assert st2["totals"]["checkpoints"] == 0
+        rev_after = client.get("/api/library", headers={"x-vac": "1"}).json()["sources"][0]["revamps"][0]
+        assert rev_after["resumable"] is False

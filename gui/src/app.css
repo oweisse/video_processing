@@ -140,4 +140,18 @@ progress {
   overflow: hidden;
 }
 progress::-webkit-progress-bar { background: var(--bg-sunken); }
-progress::-webkit-progress-value { background: var(--accent); }
+progress::-webkit-progress-value { background: var(--accent); transition: width 0.25s ease; }
+progress.indeterminate {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--bg-sunken) 0 10px,
+    color-mix(in srgb, var(--accent) 45%, var(--bg-sunken)) 10px 20px
+  );
+  background-size: 28px 6px;
+  animation: progress-slide 0.9s linear infinite;
+}
+progress.indeterminate::-webkit-progress-bar { background: transparent; }
+@keyframes progress-slide {
+  from { background-position: 0 0; }
+  to { background-position: 28px 0; }
+}

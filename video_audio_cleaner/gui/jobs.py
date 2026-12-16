@@ -19,9 +19,14 @@ from pathlib import Path
 from .. import memory
 
 # Heavy jobs share one lane; preparing sources (ffmpeg, light) runs beside them.
-ML_TYPES = {"clean", "clean_candidate", "tune", "export", "export_estimate", "subtitles", "subtitles_translate"}
+ML_TYPES = {
+    "clean", "clean_candidate", "tune", "export", "export_estimate",
+    "subtitles", "subtitles_translate", "revamp_video",
+}
 MAX_MESSAGES = 40
 CANCEL_LADDER = ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 3.0))
+# Video revamp catches SIGINT to flush/salvage completed blocks into a usable partial MP4.
+REVAMP_CANCEL_LADDER = ((signal.SIGINT, 30.0), (signal.SIGTERM, 15.0), (signal.SIGKILL, 3.0))
 ACTIVE = ("queued", "running")
 
 
@@ -147,9 +152,14 @@ class JobQueue:
             pgid = os.getpgid(proc.pid)
         except OSError:
             return job
-        for sig, wait in CANCEL_LADDER:
+        ladder = REVAMP_CANCEL_LADDER if job.get("type") == "revamp_video" else CANCEL_LADDER
+        for idx, (sig, wait) in enumerate(ladder):
             try:
-                os.killpg(pgid, sig)
+                if job.get("type") == "revamp_video" and idx == 0:
+                    # Signal only the revamp CLI first so its child salvage ffmpeg isn't killed mid-write.
+                    os.kill(proc.pid, sig)
+                else:
+                    os.killpg(pgid, sig)
             except OSError:
                 break
             try:
@@ -309,7 +319,10 @@ class JobQueue:
         self._publish(job)
         log_path = Path(job["log"])
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        repo_root = str(Path(__file__).resolve().parents[2])
+        prev_pp = os.environ.get("PYTHONPATH")
+        pp = f"{repo_root}{os.pathsep}{prev_pp}" if prev_pp else repo_root
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONPATH=pp)
         last_publish = 0.0
         with open(log_path, "ab", buffering=0) as log:
             log.write(f"$ {job.get('display') or ' '.join(job['argv'])}\n".encode())

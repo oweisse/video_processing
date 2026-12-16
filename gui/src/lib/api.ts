@@ -117,10 +117,14 @@ export interface StorageRow {
   exists: boolean;
   versions: number;
   tunings: number;
+  revamps?: number;
+  checkpoint_runs?: number;
   original: number;
   editing: number;
   tuning: number;
   rendered: number;
+  revamped?: number;
+  checkpoints?: number;
   subtitles: number;
   extra: number;
 }
@@ -128,7 +132,11 @@ export interface StorageRow {
 export interface StorageUsage {
   project: string | null;
   videos: StorageRow[];
-  totals: { original: number; editing: number; tuning: number; rendered: number; subtitles: number; extra: number; project_files: number; exported: number };
+  totals: {
+    original: number; editing: number; tuning: number; rendered: number;
+    revamped?: number; checkpoints?: number;
+    subtitles: number; extra: number; project_files: number; exported: number;
+  };
   trash: number;
 }
 
@@ -160,6 +168,73 @@ export interface Plan {
   windows: PlanWindow[];
 }
 
+export interface VideoRevamp {
+  id: string;
+  source_id: string;
+  source_path: string;
+  source_name: string;
+  start_sec: number;
+  duration_sec: number;
+  end_sec: number;
+  requested_duration_sec?: number;
+  requested_end_sec?: number;
+  fps: number;
+  preset: "hq" | "fast";
+  preset_label: string;
+  stabilize: boolean;
+  white_balance: boolean;
+  crop_pillarbox?: boolean;
+  block_sec?: number;
+  status?: "complete" | "partial";
+  resumable?: boolean;
+  completed_blocks?: number;
+  total_blocks?: number;
+  completed_frames?: number;
+  total_frames?: number;
+  tag: string | null;
+  created: string | null;
+  restored_path: string;
+  before_after_path: string;
+  has_audio: boolean;
+  has_before_after: boolean;
+  width: number;
+  height: number;
+  size: number | null;
+  before_after_size?: number | null;
+  elapsed_sec: number | null;
+  exists: boolean;
+  stats?: Record<string, any>;
+}
+
+export interface RevampPresetInfo {
+  label: string;
+  description: string;
+  max_target_w: number;
+  max_target_h: number;
+  s_per_frame: number;
+  memory_gb: number;
+}
+
+export interface RevampEstimate {
+  preset: "hq" | "fast";
+  preset_label: string;
+  duration_sec: number;
+  est_fps: number;
+  est_frames: number;
+  s_per_frame: number;
+  est_seconds: number;
+  est_label: string;
+  memory_gb: number;
+  max_target_w: number;
+  max_target_h: number;
+  block_sec?: number;
+  est_blocks?: number;
+  est_disk_gb?: number;
+  free_disk_gb?: number;
+  disk_ok?: boolean;
+  presets: Record<"hq" | "fast", RevampPresetInfo>;
+}
+
 export interface Source {
   id: string;
   path: string;
@@ -167,6 +242,7 @@ export interface Source {
   exists: boolean;
   outputs: Output[];
   plans: Plan[];
+  revamps?: VideoRevamp[];
   source_kind: SourceKind | null;
   probe: Probe | null;
   prep?: { proxy: boolean; thumbs: boolean; peaks: boolean };
@@ -356,6 +432,8 @@ export const api = {
   deleteOutput: (name: string) => call<{ moved: string[]; projects: string[] }>("POST", `/api/outputs/${encodeURIComponent(name)}/delete`),
   outputUsedBy: (name: string) => call<{ used_by: { project: string; clips: number }[] }>("GET", `/api/outputs/${encodeURIComponent(name)}/used-by`),
   storage: (project?: string | null) => call<StorageUsage>("GET", `/api/storage${project ? `?${q({ project })}` : ""}`),
+  discardCheckpoints: (project?: string | null) =>
+    call<{ freed: number; cleaned: number }>("POST", `/api/storage/discard-checkpoints${project ? `?${q({ project })}` : ""}`),
   emptyTrash: () => call<{ freed: number }>("POST", "/api/trash/empty"),
   previewName: (source_id: string, start_sec: number, duration_sec: number | null, tag: string | null) =>
     call<{ name: string; exists: boolean }>("GET", `/api/outputs/preview-name?${q({ source_id, start_sec, duration_sec, tag })}`),
@@ -387,6 +465,9 @@ export const api = {
   retry: (id: string) => call<Job>("POST", `/api/jobs/${id}/retry`),
   removeJob: (id: string) => call<{ removed: string }>("POST", `/api/jobs/${id}/remove`),
   clearJobs: () => call<{ removed: string[] }>("POST", "/api/jobs/clear"),
+  revampEstimate: (source_id: string, start_sec: number, duration_sec: number, preset: "hq" | "fast" = "hq", block_sec = 10) =>
+    call<RevampEstimate>("GET", `/api/video-revamp/estimate?${q({ source_id, start_sec, duration_sec, preset, block_sec })}`),
+  deleteRevamp: (id: string) => call<{ ok: boolean; trash: string }>("DELETE", `/api/video-revamp/${encodeURIComponent(id)}`),
 };
 
 export const media = {

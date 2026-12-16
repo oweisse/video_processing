@@ -1,0 +1,569 @@
+<script lang="ts">
+  // Multi-version side-by-side comparison modal: compare Original vs any Revamped HD version,
+  // OR compare two different Revamped HD versions side-by-side, with and without sound, and
+  // choose which version goes into the output pane.
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { media, type VideoRevamp } from "../lib/api";
+  import { revampLabel } from "../lib/edit";
+  import { formatClock } from "../lib/time";
+  import Icon from "../components/Icon.svelte";
+
+  type ViewMode = "side_by_side" | "left" | "right";
+  const ORIG = "__original";
+
+  let {
+    versions,
+    initialRight,
+    initialLeft = null,
+    sourceId,
+    activeRevampId = undefined,
+    modeLabel = "clip",
+    onclose,
+    onuse,
+    onresume,
+  }: {
+    versions: VideoRevamp[];
+    initialRight: VideoRevamp;
+    initialLeft?: VideoRevamp | null;
+    sourceId: string;
+    /** When inspecting an output clip: revamp.id if using a revamp, null if using original; undefined from Source. */
+    activeRevampId?: string | null;
+    modeLabel?: "clip" | "stretch";
+    onclose: () => void;
+    onuse: (chosen: VideoRevamp | null) => void;
+    onresume?: (r: VideoRevamp) => void;
+  } = $props();
+
+  let dialogEl = $state<HTMLDialogElement | null>(null);
+  let singleEl = $state<HTMLVideoElement | null>(null);
+  let leftEl = $state<HTMLVideoElement | null>(null);
+  let rightEl = $state<HTMLVideoElement | null>(null);
+
+  // Deduplicate versions while ensuring initialRight is always included.
+  const allVersions = $derived.by(() => {
+    const map = new Map<string, VideoRevamp>();
+    for (const v of versions) map.set(v.id, v);
+    map.set(initialRight.id, initialRight);
+    return [...map.values()].sort((a, b) => (b.created ?? "").localeCompare(a.created ?? ""));
+  });
+
+  let leftId = $state<string>(untrack(() => initialLeft?.id ?? ORIG));
+  let rightId = $state<string>(untrack(() => initialRight.id));
+  let view = $state<ViewMode>("side_by_side");
+  let soundOn = $state(true);
+  let playing = $state(false);
+  let localTime = $state(0);
+
+  const leftRevamp = $derived(leftId === ORIG ? null : (allVersions.find((v) => v.id === leftId) ?? null));
+  const rightRevamp = $derived(rightId === ORIG ? null : (allVersions.find((v) => v.id === rightId) ?? null));
+
+  const optionLabel = (r: VideoRevamp) => {
+    const when = r.created ? ` · ${r.created.slice(11, 16)}` : "";
+    return `HD · ${revampLabel(r)} (${r.width}×${r.height}${when})`;
+  };
+  const shortTitle = (r: VideoRevamp | null) => (r ? `HD · ${revampLabel(r)}` : "Original video");
+
+  // Compute common source time window [winStart, winEnd] across the two chosen sides.
+  const windowRange = $derived.by(() => {
+    if (leftRevamp && rightRevamp) {
+      const a = Math.max(leftRevamp.start_sec, rightRevamp.start_sec);
+      const b = Math.min(leftRevamp.end_sec, rightRevamp.end_sec);
+      if (b > a + 0.1) return { start: a, end: b, disjoint: false };
+      return { start: rightRevamp.start_sec, end: rightRevamp.end_sec, disjoint: true };
+    }
+    const r = rightRevamp ?? leftRevamp ?? initialRight;
+    return { start: r.start_sec, end: r.end_sec, disjoint: false };
+  });
+  const duration = $derived(Math.max(0.1, windowRange.end - windowRange.start));
+
+  // Use the pre-rendered frame-locked before_after.mp4 whenever comparing Original (Left) vs a Revamp (Right)
+  // in side-by-side mode; for any other pair (e.g. Revamp A vs Revamp B), sync two <video> players side-by-side.
+  const useSinglePrebuilt = $derived(
+    view === "side_by_side" && leftId === ORIG && !!rightRevamp?.has_before_after,
+  );
+  const useDualSync = $derived(view === "side_by_side" && !useSinglePrebuilt);
+
+  function mediaFor(r: VideoRevamp | null) {
+    if (r) {
+      return {
+        url: media.file(r.restored_path),
+        offset: Math.max(0, windowRange.start - r.start_sec),
+      };
+    }
+    return {
+      url: `/media/proxy?source=${encodeURIComponent(sourceId)}`,
+      offset: windowRange.start,
+    };
+  }
+
+  const singleSpec = $derived.by(() => {
+    if (useSinglePrebuilt && rightRevamp) {
+      return { url: media.file(rightRevamp.before_after_path), offset: 0 };
+    }
+    return mediaFor(view === "left" ? leftRevamp : rightRevamp);
+  });
+  const leftSpec = $derived(mediaFor(leftRevamp));
+  const rightSpec = $derived(mediaFor(rightRevamp));
+
+  onMount(() => {
+    const dlg = dialogEl;
+    if (!dlg) return;
+    if (!dlg.open) dlg.showModal();
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e: PointerEvent) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      const onDown = (e: PointerEvent) => { pressedOutside = outside(e); };
+      const onUp = (e: PointerEvent) => { if (pressedOutside && outside(e)) dlg.close(); };
+      dlg.addEventListener("pointerdown", onDown);
+      dlg.addEventListener("pointerup", onUp);
+      return () => {
+        dlg.removeEventListener("pointerdown", onDown);
+        dlg.removeEventListener("pointerup", onUp);
+      };
+    }
+  });
+
+  // Drift-lock rightVideo to leftVideo in dual side-by-side mode.
+  let raf = 0;
+  function syncLoop() {
+    if (useDualSync && leftEl && rightEl) {
+      const lRel = leftEl.currentTime - leftSpec.offset;
+      if (playing && lRel >= duration - 0.03) {
+        leftEl.pause();
+        rightEl.pause();
+        playing = false;
+        localTime = duration;
+      } else {
+        localTime = Math.max(0, Math.min(duration, lRel));
+        const expectedR = rightSpec.offset + localTime;
+        const drift = rightEl.currentTime - expectedR;
+        if (!rightEl.seeking && rightEl.readyState >= 2) {
+          if (Math.abs(drift) > 0.25) rightEl.currentTime = expectedR;
+          else if (playing && Math.abs(drift) > 0.04) rightEl.playbackRate = Math.max(0.92, Math.min(1.08, 1 - drift));
+          else if (rightEl.playbackRate !== 1) rightEl.playbackRate = 1;
+        }
+        if (playing && rightEl.paused && rightEl.readyState >= 2) void rightEl.play().catch(() => {});
+        if (!playing && !rightEl.paused) rightEl.pause();
+      }
+    }
+    raf = requestAnimationFrame(syncLoop);
+  }
+  onMount(() => { raf = requestAnimationFrame(syncLoop); });
+  onDestroy(() => cancelAnimationFrame(raf));
+
+  // Keep mute states updated cleanly (in dual mode only Left outputs sound so audio never doubles).
+  $effect(() => {
+    const mute = !soundOn;
+    if (singleEl) singleEl.muted = mute;
+    if (leftEl) leftEl.muted = mute;
+    if (rightEl) rightEl.muted = true;
+  });
+
+  let pendingSeek = 0;
+  let resumeAfterChange = false;
+  function preserveAndSwitch(fn: () => void) {
+    resumeAfterChange = playing;
+    pendingSeek = Math.min(localTime, duration);
+    singleEl?.pause();
+    leftEl?.pause();
+    rightEl?.pause();
+    playing = false;
+    fn();
+  }
+
+  function applyPending(el: HTMLVideoElement | null, offset: number, startPlay: boolean) {
+    if (!el) return;
+    const t = Math.max(0, Math.min(duration, pendingSeek));
+    el.currentTime = offset + t;
+    localTime = t;
+    if (startPlay) {
+      void el.play().catch(() => {});
+    }
+  }
+
+  function onSingleLoaded() {
+    if (!singleEl) return;
+    singleEl.muted = !soundOn;
+    const shouldPlay = resumeAfterChange;
+    resumeAfterChange = false;
+    applyPending(singleEl, singleSpec.offset, shouldPlay);
+  }
+
+  function onDualLoaded() {
+    if (!leftEl || !rightEl) return;
+    leftEl.muted = !soundOn;
+    rightEl.muted = true;
+    const shouldPlay = resumeAfterChange;
+    if (leftEl.readyState >= 1) leftEl.currentTime = leftSpec.offset + Math.max(0, Math.min(duration, pendingSeek));
+    if (rightEl.readyState >= 1) rightEl.currentTime = rightSpec.offset + Math.max(0, Math.min(duration, pendingSeek));
+    if (shouldPlay && leftEl.readyState >= 2 && rightEl.readyState >= 2) {
+      resumeAfterChange = false;
+      playing = true;
+      void leftEl.play().catch(() => {});
+      void rightEl.play().catch(() => {});
+    }
+  }
+
+  function onSingleTimeUpdate() {
+    if (!singleEl) return;
+    const rel = singleEl.currentTime - singleSpec.offset;
+    if (!useSinglePrebuilt && rel >= duration - 0.03) {
+      singleEl.pause();
+      playing = false;
+      localTime = duration;
+      return;
+    }
+    localTime = Math.max(0, Math.min(duration, rel));
+  }
+
+  function togglePlay() {
+    if (useDualSync) {
+      if (!leftEl || !rightEl) return;
+      if (playing) {
+        leftEl.pause();
+        rightEl.pause();
+        playing = false;
+      } else {
+        if (localTime >= duration - 0.05) seekTo(0);
+        playing = true;
+        void leftEl.play().catch(() => {});
+        void rightEl.play().catch(() => {});
+      }
+      return;
+    }
+    if (!singleEl) return;
+    if (singleEl.paused) {
+      if (localTime >= duration - 0.05) seekTo(0);
+      void singleEl.play().catch(() => {});
+    } else {
+      singleEl.pause();
+    }
+  }
+
+  function seekTo(sec: number) {
+    const clamped = Math.max(0, Math.min(duration, sec));
+    localTime = clamped;
+    pendingSeek = clamped;
+    if (useDualSync) {
+      if (leftEl) leftEl.currentTime = leftSpec.offset + clamped;
+      if (rightEl) rightEl.currentTime = rightSpec.offset + clamped;
+    } else if (singleEl) {
+      singleEl.currentTime = singleSpec.offset + clamped;
+    }
+  }
+
+  function swapSides() {
+    preserveAndSwitch(() => {
+      const prev = leftId;
+      leftId = rightId;
+      rightId = prev;
+    });
+  }
+
+  function onKeydown(ev: KeyboardEvent) {
+    const tag = (ev.target as HTMLElement)?.tagName;
+    if (tag === "INPUT" || tag === "SELECT") return;
+    if (ev.key === " ") {
+      ev.preventDefault();
+      togglePlay();
+    } else if (ev.key.toLowerCase() === "m") {
+      ev.preventDefault();
+      soundOn = !soundOn;
+    } else if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      seekTo(localTime - (ev.shiftKey ? 5 : 1));
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      seekTo(localTime + (ev.shiftKey ? 5 : 1));
+    }
+  }
+
+  function handleClose() {
+    singleEl?.pause();
+    leftEl?.pause();
+    rightEl?.pause();
+    if (dialogEl) dialogEl.returnValue = "";
+    onclose();
+  }
+
+  const verb = $derived(modeLabel === "clip" ? "Use" : "Add");
+</script>
+
+<dialog
+  bind:this={dialogEl}
+  aria-labelledby="compare-dialog-title"
+  {...({ closedby: "any" } as any)}
+  onclose={handleClose}
+  onkeydown={onKeydown}
+>
+  <header class="dlg-head row">
+    <h1 id="compare-dialog-title">
+      Compare Video · {formatClock(windowRange.start)}–{formatClock(windowRange.end)}
+    </h1>
+    {#if allVersions.length > 1}
+      <span class="chip">{allVersions.length} revamped versions</span>
+    {/if}
+    <span class="spacer"></span>
+    {#if activeRevampId !== undefined}
+      <span class="chip" class:done={!!activeRevampId}>
+        Output: {activeRevampId ? shortTitle(allVersions.find((v) => v.id === activeRevampId) ?? null) : "Original"}
+      </span>
+    {/if}
+    <button type="button" class="icon ghost" aria-label="Close" title="Close (Esc)" onclick={() => dialogEl?.close()}>
+      <Icon name="x" />
+    </button>
+  </header>
+
+  <div class="dlg-body col">
+    <div class="toolbar row">
+      <label class="row picker">
+        <span class="dim small">Left</span>
+        <select value={leftId} onchange={(e) => preserveAndSwitch(() => (leftId = (e.target as HTMLSelectElement).value))}>
+          <option value={ORIG}>Original video</option>
+          {#each allVersions as v (v.id)}
+            <option value={v.id}>{optionLabel(v)}</option>
+          {/each}
+        </select>
+      </label>
+
+      <button type="button" class="small" onclick={swapSides} title="Swap Left and Right">⇄</button>
+
+      <label class="row picker">
+        <span class="dim small">Right</span>
+        <select value={rightId} onchange={(e) => preserveAndSwitch(() => (rightId = (e.target as HTMLSelectElement).value))}>
+          <option value={ORIG}>Original video</option>
+          {#each allVersions as v (v.id)}
+            <option value={v.id}>{optionLabel(v)}</option>
+          {/each}
+        </select>
+      </label>
+
+      <div class="seg row" role="group" aria-label="Comparison view mode">
+        <button type="button" class:on={view === "side_by_side"} aria-pressed={view === "side_by_side"}
+                onclick={() => preserveAndSwitch(() => (view = "side_by_side"))}>Side-by-side</button>
+        <button type="button" class:on={view === "left"} aria-pressed={view === "left"}
+                onclick={() => preserveAndSwitch(() => (view = "left"))}>Left only</button>
+        <button type="button" class:on={view === "right"} aria-pressed={view === "right"}
+                onclick={() => preserveAndSwitch(() => (view = "right"))}>Right only</button>
+      </div>
+
+      <button type="button" class="sound-btn" class:muted={!soundOn} aria-pressed={soundOn}
+              onclick={() => (soundOn = !soundOn)} title="Toggle sound (M)">
+        {soundOn ? "🔊 Sound: On" : "🔇 Sound: Muted"}
+      </button>
+    </div>
+
+    {#if windowRange.disjoint}
+      <div class="warn small">These two revamped versions do not overlap in time — choose two versions that cover the same stretch to compare side-by-side.</div>
+    {/if}
+
+    <div class="stage" class:dual={useDualSync}>
+      {#if useDualSync}
+        <div class="pane">
+          <span class="pane-tag">LEFT · {shortTitle(leftRevamp)}</span>
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={leftEl}
+            src={leftSpec.url}
+            preload="auto"
+            playsinline
+            muted={!soundOn}
+            onclick={togglePlay}
+            onloadedmetadata={onDualLoaded}
+            onplay={() => (playing = true)}
+            onpause={() => (playing = false)}
+          ></video>
+        </div>
+        <div class="pane">
+          <span class="pane-tag right">RIGHT · {shortTitle(rightRevamp)}</span>
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={rightEl}
+            src={rightSpec.url}
+            preload="auto"
+            playsinline
+            muted
+            onclick={togglePlay}
+            onloadedmetadata={onDualLoaded}
+          ></video>
+        </div>
+      {:else}
+        <div class="pane single">
+          {#if view !== "side_by_side"}
+            <span class="pane-tag">{view === "left" ? `LEFT · ${shortTitle(leftRevamp)}` : `RIGHT · ${shortTitle(rightRevamp)}`}</span>
+          {/if}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={singleEl}
+            src={singleSpec.url}
+            preload="auto"
+            playsinline
+            muted={!soundOn}
+            onclick={togglePlay}
+            onloadedmetadata={onSingleLoaded}
+            ontimeupdate={onSingleTimeUpdate}
+            onplay={() => (playing = true)}
+            onpause={() => (playing = false)}
+            onended={() => (playing = false)}
+          ></video>
+        </div>
+      {/if}
+    </div>
+
+    <div class="transport row">
+      <!-- svelte-ignore a11y_autofocus -->
+      <button type="button" class="small" autofocus onclick={togglePlay} title="Play / Pause (Space)">
+        {playing ? "❚❚ Pause" : "▶ Play"}
+      </button>
+      <button type="button" class="small" onclick={() => seekTo(localTime - 1)} title="Back 1 s (←)">−1 s</button>
+      <button type="button" class="small" onclick={() => seekTo(localTime + 1)} title="Forward 1 s (→)">+1 s</button>
+      <input
+        class="scrubber"
+        type="range"
+        min="0"
+        max={duration}
+        step="0.04"
+        value={localTime}
+        aria-label="Comparison playhead"
+        oninput={(e) => seekTo(Number((e.target as HTMLInputElement).value))}
+      />
+      <span class="mono small">
+        {formatClock(windowRange.start + localTime)} <span class="faint">({localTime.toFixed(1)}s / {duration.toFixed(1)}s)</span>
+      </span>
+    </div>
+
+    <footer class="dlg-foot row">
+      <span class="faint small"><kbd>Space</kbd> play/pause · <kbd>M</kbd> sound on/off · <kbd>←</kbd>/<kbd>→</kbd> ±1 s</span>
+      <span class="spacer"></span>
+      {#if onresume && (rightRevamp?.resumable || leftRevamp?.resumable)}
+        {@const resumableTarget = rightRevamp?.resumable ? rightRevamp : leftRevamp!}
+        <button type="button" onclick={() => { onresume(resumableTarget); dialogEl?.close(); }}>
+          Resume partial ({Math.round(resumableTarget.duration_sec)}/{Math.round(resumableTarget.requested_duration_sec ?? resumableTarget.duration_sec)} s)…
+        </button>
+      {/if}
+      <button type="button" onclick={() => { onuse(null); dialogEl?.close(); }}>
+        {verb} Original
+      </button>
+      {#if leftRevamp && leftRevamp.id !== rightRevamp?.id}
+        <button type="button" class="primary" onclick={() => { onuse(leftRevamp); dialogEl?.close(); }}>
+          {verb} Left ({revampLabel(leftRevamp)})
+        </button>
+      {/if}
+      {#if rightRevamp}
+        <button type="button" class="primary" onclick={() => { onuse(rightRevamp); dialogEl?.close(); }}>
+          {verb} {leftRevamp && leftRevamp.id !== rightRevamp.id ? `Right (${revampLabel(rightRevamp)})` : `Revamped HD (${revampLabel(rightRevamp)})`}
+        </button>
+      {/if}
+    </footer>
+  </div>
+</dialog>
+
+<style>
+  dialog {
+    padding: 0;
+    margin: auto;
+    width: min(1280px, 96vw);
+    max-height: 94vh;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    box-shadow: 0 20px 60px rgb(0 0 0 / 0.72);
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.68);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  .dlg-head {
+    flex: 0 0 38px;
+    padding: 0 8px 0 14px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--gap);
+    gap: 10px;
+  }
+  h1 { font-size: 13px; font-weight: 600; }
+  .dlg-body {
+    padding: 12px 14px 14px;
+    gap: 10px;
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+  }
+  .toolbar { gap: 8px; flex-wrap: wrap; }
+  .picker { gap: 5px; }
+  .picker select { max-width: 260px; font-size: 11.5px; padding: 3px 6px; }
+  .seg { gap: 0; }
+  .seg button { border-radius: 0; margin-left: -1px; }
+  .seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); margin-left: 0; }
+  .seg button:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+  .seg button.on { background: var(--accent-dim); border-color: var(--accent); color: #fff; z-index: 1; }
+  .sound-btn.muted { color: var(--warn); }
+  .stage {
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 280px;
+    max-height: 62vh;
+    overflow: hidden;
+  }
+  .stage.dual {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    background: #1a1a1f;
+  }
+  .pane {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    overflow: hidden;
+  }
+  .pane-tag {
+    position: absolute;
+    left: 10px;
+    top: 10px;
+    z-index: 2;
+    padding: 2px 8px;
+    border-radius: 3px;
+    background: rgb(0 0 0 / 0.72);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+  .pane-tag.right { color: #b99cff; }
+  video {
+    width: 100%;
+    max-height: 62vh;
+    object-fit: contain;
+    cursor: pointer;
+    display: block;
+  }
+  .transport { gap: 8px; }
+  .scrubber { flex: 1; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
+  .small { font-size: 11px; }
+  .dlg-foot {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+</style>

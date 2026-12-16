@@ -1,5 +1,5 @@
 // The edit model, mirroring video_audio_cleaner/export.py (docs/gui-design.md §8).
-import type { Output, Probe, Source } from "./api";
+import type { Output, Probe, Source, VideoRevamp } from "./api";
 
 export interface ClipAudio {
   file?: string; // a cleaned output covering the clip (absolute path, for export)
@@ -10,12 +10,21 @@ export interface ClipAudio {
   mute?: boolean;
 }
 
+export interface ClipVideo {
+  file: string; // absolute path to restored.mp4 (for export & player)
+  revamp_id: string; // VideoRevamp.id in the library
+  start_sec: number; // source time where the revamped video starts
+  duration_sec: number; // revamped video's length
+  label?: string; // short display label (e.g. "High Quality · stabilized")
+}
+
 export interface Clip {
   id: string;
   source: string;
   in_sec: number;
   out_sec: number;
   audio: ClipAudio | null; // null: the source's own audio
+  video?: ClipVideo | null; // null/absent: the source's own original picture
   // crossfade: picture and sound overlap the previous clip; soft_cut: the picture cuts,
   // the sound blends (or dips) around the cut and nothing moves.
   transition_in?: { type: "crossfade" | "soft_cut"; sec: number } | null;
@@ -184,6 +193,45 @@ export function audioFor(o: Output | null, gain = 0): ClipAudio | null {
   const a: ClipAudio = { file: o.path, output: o.file, start_sec: o.window.actual_start_sec, gain_db: gain };
   if (o.window.actual_duration_sec != null) a.duration_sec = o.window.actual_duration_sec;
   return a;
+}
+
+/** Every existing revamped video stretch that covers [inSec, outSec] of the source, newest first. */
+export function coveringRevamps(source: Pick<Source, "revamps"> | null, inSec: number, outSec: number): VideoRevamp[] {
+  if (!source?.revamps?.length) return [];
+  return source.revamps
+    .filter((r) => r.exists && r.start_sec <= inSec + 0.08 && r.start_sec + r.duration_sec >= outSec - 0.08)
+    .sort((a, b) => (b.created ?? "").localeCompare(a.created ?? ""));
+}
+
+export function coveringRevamp(source: Pick<Source, "revamps"> | null, inSec: number, outSec: number, preferId?: string): VideoRevamp | null {
+  const covers = coveringRevamps(source, inSec, outSec);
+  if (!covers.length) return null;
+  return covers.find((r) => r.id === preferId) ?? covers[0];
+}
+
+export function revampLabel(
+  r: Pick<VideoRevamp, "preset_label" | "stabilize" | "tag"> & Partial<Pick<VideoRevamp, "status" | "duration_sec" | "requested_duration_sec">>,
+): string {
+  const parts = [r.preset_label || "Revamped"];
+  if (r.stabilize) parts.push("stabilized");
+  if (r.status === "partial") {
+    const done = Math.round(r.duration_sec ?? 0);
+    const req = Math.round(r.requested_duration_sec ?? done);
+    parts.push(req > done ? `partial ${done}/${req}s` : "partial");
+  }
+  if (r.tag) parts.push(r.tag);
+  return parts.join(" · ");
+}
+
+export function videoFor(r: VideoRevamp | null): ClipVideo | null {
+  if (!r) return null;
+  return {
+    file: r.restored_path,
+    revamp_id: r.id,
+    start_sec: r.start_sec,
+    duration_sec: r.duration_sec,
+    label: revampLabel(r),
+  };
 }
 
 // ------------------------------------------------------------------ how clips' sounds meet

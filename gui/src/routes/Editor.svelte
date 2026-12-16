@@ -3,8 +3,10 @@
   // them on the timeline, lay music under them, export one MP4.
   import { onDestroy, untrack } from "svelte";
   import { ltr } from "../lib/bidi";
-  import { api, ApiError, media, type Output, type Source } from "../lib/api";
+  import { api, ApiError, media, type Output, type Source, type VideoRevamp } from "../lib/api";
   import ExportDialog from "../edit/ExportDialog.svelte";
+  import RevampVideoDialog from "../edit/RevampVideoDialog.svelte";
+  import RevampCompareDialog from "../edit/RevampCompareDialog.svelte";
   import { audioContext } from "../lib/audio";
   import { STREAM_AFTER } from "../lib/voices";
   import { versionName, versionSettings, type Piece } from "../media/pieces";
@@ -26,7 +28,8 @@
   import { cleanStretches, clipStretch, type BatchRow } from "../edit/cleanclips";
   import { awaiting, await_, forget } from "../edit/awaiting.svelte";
   import {
-    audioFor, coveringOutput, coveringOutputs, glideFrame, matchFrame, sameFrame, zoomGlide, zoomJoin, ZOOM_GLIDE_CHOICES, ZOOM_GLIDE_SEC, displayWidth, suggestCanvas, zoomOf, duration as editDuration, joinsOf, newId, place, clipAt, split, withLevels,
+    audioFor, coveringOutput, coveringOutputs, coveringRevamp, coveringRevamps, revampLabel, videoFor,
+    glideFrame, matchFrame, sameFrame, zoomGlide, zoomJoin, ZOOM_GLIDE_CHOICES, ZOOM_GLIDE_SEC, displayWidth, suggestCanvas, zoomOf, duration as editDuration, joinsOf, newId, place, clipAt, split, withLevels,
     type Clip, type Join, type JoinInfo, type MusicClip, type Project,
   } from "../lib/edit";
   import { Program } from "../lib/program";
@@ -206,6 +209,10 @@
     if (!videoA || !videoB || program) return;
     const pr = new Program(audioContext(), [videoA, videoB], {
       proxy: (id) => `/media/proxy?source=${encodeURIComponent(id)}`,
+      clipVideo: (c) =>
+        c.video?.file
+          ? { url: media.file(c.video.file), offset: Math.max(0, c.in_sec - (c.video.start_sec ?? 0)) }
+          : null,
       // A cleaned clip plays from its whole output (sound to spare is in it); original
       // sound is cut for the clip, with what a soft cut borrows on either side.
       // Long original sound streams from the editing copy, which carries it.
@@ -539,12 +546,128 @@
   let cleaningClip = $state<string | null>(null); // the timeline clip the open clean form is for
   let cleaningBatch = $state<BatchRow[] | null>(null);
   let candidatesFor = $state<{ plan: string; win: string; clip?: string; jobs?: string[] } | null>(null);
+  // Video revamp (FlashVSR v1.1) and side-by-side compare dialogs.
+  let revamping = $state<{ source: Source; start: number; end: number; clipIndex: number | null } | null>(null);
+  let comparingRevamp = $state<{
+    revamp: VideoRevamp;
+    versions: VideoRevamp[];
+    sourceId: string;
+    clipId: string | null;
+    range?: { a: number; b: number };
+  } | null>(null);
   // Both players stop while one of these is open (it has its own player).
   $effect(() => {
-    if (cleaning || cleaningBatch || candidatesFor || framing) {
+    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp) {
       program?.pause();
       srcVideo?.pause();
     }
+  });
+  function overlappingRevamps(s: Source | null, a: number, b: number): VideoRevamp[] {
+    if (!s?.revamps?.length) return [];
+    return s.revamps
+      .filter((r) => r.exists && Math.min(r.end_sec, b) - Math.max(r.start_sec, a) > 0.2)
+      .sort((x, y) => (y.created ?? "").localeCompare(x.created ?? ""));
+  }
+  function openRevampCompare(s: Source, primary: VideoRevamp, clipId: string | null, range?: { a: number; b: number }) {
+    const a = range ? range.a : primary.start_sec;
+    const b = range ? range.b : primary.end_sec;
+    comparingRevamp = {
+      revamp: primary,
+      versions: overlappingRevamps(s, a, b),
+      sourceId: s.id,
+      clipId,
+      range,
+    };
+  }
+  /** Single-click on a purple revamped bar on the video strip: re-select that exact stretch & version. */
+  function selectRevampBar(id: string, r: VideoRevamp, t?: number) {
+    seekSource(id, t !== undefined && t >= r.start_sec && t <= r.end_sec ? t : r.start_sec);
+    markIn = r.start_sec;
+    markOut = r.end_sec;
+    videoChoice = r.id;
+  }
+  /** Double-click or right-click Compare on a purple revamped bar. */
+  function compareRevampBar(id: string, r: VideoRevamp) {
+    const s = sourceById(id);
+    if (!s) return;
+    selectRevampBar(id, r);
+    openRevampCompare(s, r, null, { a: r.start_sec, b: r.end_sec });
+  }
+  /** After deleting a revamped version from its strip menu: revert any clips using it back to original. */
+  function dropRevamp(revampId: string) {
+    if (videoChoice === revampId) videoChoice = "__original";
+    commit((p) => {
+      for (const c of p.tracks.video) {
+        if (c.video?.revamp_id === revampId) c.video = null;
+      }
+    });
+    void loadLibrary();
+    toast("Revamped version moved to _trash; any clips using it now show the original video.");
+  }
+  async function resumeRevamp(r: VideoRevamp) {
+    try {
+      const job = await api.submit({
+        type: "revamp_video",
+        source_id: r.source_id,
+        resume_run_id: r.id,
+        start_sec: r.start_sec,
+        duration_sec: r.requested_duration_sec ?? r.duration_sec,
+        preset: r.preset,
+        stabilize: r.stabilize,
+        white_balance: r.white_balance,
+        crop_pillarbox: r.crop_pillarbox ?? true,
+        block_sec: r.block_sec ?? 10,
+        tag: r.tag,
+      });
+      toast(`Resuming revamp from ${Math.round(r.duration_sec)} s (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs.`);
+    } catch (e) {
+      reportError(e);
+    }
+  }
+  function revampStretch() {
+    if (!src || !markRange) return;
+    revamping = { source: src, start: markRange.a, end: markRange.b, clipIndex: null };
+  }
+  function revampClip(c: Clip) {
+    const s = sourceById(c.source);
+    if (!s) return;
+    const idx = project ? project.tracks.video.indexOf(c) : -1;
+    revamping = { source: s, start: c.in_sec, end: c.out_sec, clipIndex: idx >= 0 ? idx : null };
+  }
+  function revampJobFor(sourceId: string, inSec: number, outSec: number) {
+    return store.jobs.find((j) => {
+      if (j.type !== "revamp_video" || (j.state !== "queued" && j.state !== "running") || j.meta?.source_id !== sourceId) return false;
+      const start = Number(j.meta?.start_sec ?? 0);
+      const dur = Number(j.meta?.duration_sec ?? 0);
+      return start <= inSec + 0.5 && start + dur >= outSec - 0.5;
+    }) ?? null;
+  }
+  function revampProgressText(j: { state: string; step?: { title?: string } | null; progress?: { processed_sec: number; total_sec: number | null; eta_sec: number | null } | null; meta?: Record<string, any> }) {
+    if (j.state === "queued") return `waiting to revamp${j.meta?.est_label ? ` (${j.meta.est_label})` : ""}…`;
+    const p = j.progress;
+    if (p?.total_sec && p.total_sec > 0) {
+      const pct = Math.min(99, Math.round((100 * p.processed_sec) / p.total_sec));
+      const eta = p.eta_sec != null && p.eta_sec > 1 ? ` · ETA ${formatDuration(p.eta_sec)}` : "";
+      return `revamping ${pct}%${eta}`;
+    }
+    return `${j.step?.title ?? "revamping video"}…`;
+  }
+  // Notify when a revamp_video job finishes so the user can compare and choose.
+  const revampDoneKey = $derived(
+    store.jobs.filter((j) => j.type === "revamp_video" && j.state === "done").map((j) => j.id).join(","),
+  );
+  let seenRevampDone: Set<string> | null = null;
+  $effect(() => {
+    const ids = revampDoneKey ? revampDoneKey.split(",") : [];
+    if (seenRevampDone === null) {
+      seenRevampDone = new Set(ids);
+      return;
+    }
+    const fresh = ids.filter((id) => !seenRevampDone!.has(id));
+    if (!fresh.length) return;
+    for (const id of fresh) seenRevampDone.add(id);
+    void loadLibrary();
+    toast("Video revamp ready! Click Compare side-by-side to preview and choose Revamped HD or Original.");
   });
   function cleanStretch() {
     if (!src || !markRange) return;
@@ -654,13 +777,22 @@
     return { a, b: Math.min(length, markOut !== null && markOut > a + 0.1 ? markOut : a + 10) };
   });
   const markCovering = $derived(markRange ? coveringOutputs(src, markRange.a, markRange.b) : []);
+  const markRevamps = $derived(markRange ? coveringRevamps(src, markRange.a, markRange.b) : []);
   let soundChoice = $state<string | null | undefined>(undefined); // undefined: the newest cleaned one
+  let videoChoice = $state<string>("__original"); // user's explicit choice: "__original" or revamp.id
   $effect(() => {
     void markIn;
     void markOut;
     void srcId;
     soundChoice = undefined;
+    // Keep chosen revamp if it still covers the marked stretch (e.g. clicking a purple bar on the strip).
+    if (videoChoice !== "__original" && !markRevamps.some((r) => r.id === videoChoice)) {
+      videoChoice = "__original";
+    }
   });
+  const markVideo = $derived(
+    videoChoice === "__original" ? null : (markRevamps.find((r) => r.id === videoChoice) ?? null),
+  );
   // The version being heard is the default when it covers the clip; else the newest.
   const markSound = $derived(
     soundChoice === null
@@ -694,12 +826,20 @@
     } else srcVideo.pause();
   }
 
-  function addClip(atPlayhead = false) {
+  function addClip(atPlayhead = false, overrideVideo?: VideoRevamp | null) {
     const s = src;
     if (!s || !project || !markRange) return;
     const { a: inSec, b: outSec } = markRange;
     const out = markSound;
-    const clip: Clip = { id: newId(), source: s.id, in_sec: inSec, out_sec: outSec, audio: audioFor(out) };
+    const chosenRevamp = overrideVideo === undefined ? markVideo : overrideVideo;
+    const clip: Clip = {
+      id: newId(),
+      source: s.id,
+      in_sec: inSec,
+      out_sec: outSec,
+      audio: audioFor(out),
+      video: videoFor(chosenRevamp),
+    };
     // Soft sound into the new clip (the join rules keep a plain cut where nothing changes).
     if (project.tracks.video.length && !(atPlayhead && time <= 0.01)) clip.transition_in = { type: "soft_cut", sec: 1 };
     commit((p) => {
@@ -837,6 +977,22 @@
           c.audio = audioFor(o, c.audio.gain_db ?? 0);
         }
       }
+      if (c.video?.revamp_id) {
+        const s = sourceById(c.source);
+        const r = coveringRevamp(s, c.in_sec, c.out_sec, c.video.revamp_id);
+        if (!r) {
+          c.video = null;
+          toast("The revamped HD video does not cover the new range: this clip now shows the original video.");
+        } else if (r.id !== c.video.revamp_id) {
+          c.video = videoFor(r);
+        }
+      }
+    });
+  }
+  function setVideo(id: string, choice: string) {
+    updateClip(id, (c) => {
+      if (choice === "__original") c.video = null;
+      else c.video = videoFor(coveringRevamps(sourceById(c.source), c.in_sec, c.out_sec).find((r) => r.id === choice) ?? null);
     });
   }
   function setAudio(id: string, choice: string) {
@@ -1058,11 +1214,24 @@
     commit((p) => {
       // re-check cleaned-audio coverage for trimmed clips
       p.tracks.video = clips.map((c) => {
-        if (!c.audio?.output) return c;
-        const o = coveringOutput(sourceById(c.source), c.in_sec, c.out_sec, c.audio.output);
-        if (o) return o.file === c.audio.output ? c : { ...c, audio: audioFor(o, c.audio.gain_db ?? 0) };
-        toast("The cleaned audio does not cover the new range: that clip now plays its original sound.");
-        return { ...c, audio: c.audio.gain_db ? { gain_db: c.audio.gain_db } : null };
+        let next = c;
+        if (next.audio?.output) {
+          const o = coveringOutput(sourceById(next.source), next.in_sec, next.out_sec, next.audio.output);
+          if (o) next = o.file === next.audio.output ? next : { ...next, audio: audioFor(o, next.audio.gain_db ?? 0) };
+          else {
+            toast("The cleaned audio does not cover the new range: that clip now plays its original sound.");
+            next = { ...next, audio: next.audio.gain_db ? { gain_db: next.audio.gain_db } : null };
+          }
+        }
+        if (next.video?.revamp_id) {
+          const r = coveringRevamp(sourceById(next.source), next.in_sec, next.out_sec, next.video.revamp_id);
+          if (r) next = r.id === next.video.revamp_id ? next : { ...next, video: videoFor(r) };
+          else {
+            toast("The revamped HD video does not cover the new range: that clip now shows the original video.");
+            next = { ...next, video: null };
+          }
+        }
+        return next;
       });
       p.tracks.music = music;
     });
@@ -1139,6 +1308,30 @@
         {/each}
         <button class="small" onclick={cleanStretch} disabled={!src?.exists}
                 title="Clean the sound of the marked stretch (autotune with candidates, as in Enhance)">Clean this stretch…</button>
+        {#if markRevamps.length}
+          <label class="row small sound" title="Choose whether the added clip uses the revamped HD video or the original video">Picture
+            <select bind:value={videoChoice}>
+              <option value="__original">original video</option>
+              {#each markRevamps as r (r.id)}
+                <option value={r.id}>revamped HD · {revampLabel(r)}</option>
+              {/each}
+            </select>
+          </label>
+          <button class="small" onclick={() => {
+            const chosen = markVideo ?? markRevamps[0];
+            if (chosen && src && markRange) openRevampCompare(src, chosen, null, { ...markRange });
+          }} title="Compare Original vs Revamped HD — or compare two revamped versions side-by-side (with or without sound)">Compare side-by-side…</button>
+        {/if}
+        {#if src && markRange}
+          {@const rjob = revampJobFor(src.id, markRange.a, markRange.b)}
+          {#if rjob}
+            <span class="chip running" title={rjob.title}>{revampProgressText(rjob)}</span>
+          {:else}
+            <button class="small" onclick={revampStretch} disabled={!src.exists}
+                    title="Enhance video sharpness & stabilize camera shake using FlashVSR v1.1 (shows time estimate before starting)">
+              {markRevamps.length ? "Revamp again…" : "Revamp video…"}</button>
+          {/if}
+        {/if}
       {/if}
       <button class="small" onclick={() => addClip(true)} title="Insert at the playhead">Insert at playhead</button>
       <button class="small primary" onclick={() => addClip(false)} title=",">＋ Add to end</button>
@@ -1166,8 +1359,12 @@
                    oninput={(e) => { if (srcVideo) srcVideo.currentTime = Number((e.target as HTMLInputElement).value); srcTime = srcVideo?.currentTime ?? 0; }} />
             <div class="cover">
               {#each src.outputs.filter((o) => o.exists && o.window?.actual_duration_sec) as o (o.file)}
-                <div class="covered" title="cleaned: {o.file}"
+                <div class="covered" title="cleaned sound: {o.file}"
                      style="left:{(o.window!.actual_start_sec / (src.probe?.duration_sec || 1)) * 100}%;width:{((o.window!.actual_duration_sec ?? 0) / (src.probe?.duration_sec || 1)) * 100}%"></div>
+              {/each}
+              {#each (src.revamps ?? []).filter((r) => r.exists) as r (r.id)}
+                <div class="revamped" title="revamped HD: {revampLabel(r)}"
+                     style="left:{(r.start_sec / (src.probe?.duration_sec || 1)) * 100}%;width:{(r.duration_sec / (src.probe?.duration_sec || 1)) * 100}%"></div>
               {/each}
               {#if markIn !== null}
                 <div class="mark" style="left:{(markIn / (src.probe?.duration_sec || 1)) * 100}%;width:{(((markOut ?? markIn) - markIn) / (src.probe?.duration_sec || 1)) * 100}%"></div>
@@ -1195,10 +1392,12 @@
                          marks={markIn !== null ? { start: markIn, end: markOut ?? markIn } : null} used={usedVideos}
                          onseek={(id, t) => seekSource(id, t)}
                          onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
-                         {hearing} onpiece={pickVersion} onadd={() => {}} onremove={() => {}} onreorder={() => {}}
+                         {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
+                         onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
+                         onadd={() => {}} onremove={() => {}} onreorder={() => {}}
                          onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
           {:else}
-            <div class="faint tiny">Green under the slider = cleaned outputs. Clips there play their cleaned sound.</div>
+            <div class="faint tiny">Green = cleaned sound · Purple = revamped HD video (click a purple bar on the strip below to re-select it).</div>
           {/if}
         {:else if src}
           <div class="prep col">
@@ -1322,6 +1521,15 @@
     <Timeline clips={project.tracks.video} music={project.tracks.music} {time} bind:pps bind:viewWidth={timelineWidth} memory="edit.timelineScroll.{name}" {selected} {thumbs}
               {sourceLength} {sourceName} onseek={(t) => program?.seek(t)} onselect={(s) => (selected = s)}
               onchange={onTimelineChange} onsound={openSoundMenu}
+              revampCountOf={(c) => coveringRevamps(sourceById(c.source), c.in_sec, c.out_sec).length}
+              onpicture={(clipId) => {
+                const clip = project?.tracks.video.find((x) => x.id === clipId);
+                if (!clip) return;
+                const s = sourceById(clip.source);
+                const revs = coveringRevamps(s, clip.in_sec, clip.out_sec);
+                const target = revs.find((r) => r.id === clip.video?.revamp_id) ?? revs[0];
+                if (s && target) openRevampCompare(s, target, clip.id, { a: clip.in_sec, b: clip.out_sec });
+              }}
               subtitles={laneItems} ccOf={(c) => subStatus(c)}
               onsubtitle={(t) => { program?.seek(t); lowerTab = "subtitles"; selected = null; }} />
     </div>
@@ -1400,6 +1608,35 @@
                   title="Clean this clip's sound with all the settings (autotune with candidates); the clip switches to the result">
             {covering.length ? "Clean again…" : "Clean this clip…"}</button>
           <button class="small danger" onclick={removeSelected}>Delete</button>
+        </div>
+        {@const clipRevamps = coveringRevamps(sourceById(c.source), c.in_sec, c.out_sec)}
+        {@const rjob = revampJobFor(c.source, c.in_sec, c.out_sec)}
+        <div class="row wrap subs-row">
+          <span class="dim small">Picture</span>
+          {#if clipRevamps.length}
+            <label class="field">
+              <select value={c.video?.revamp_id ?? "__original"} onchange={(e) => setVideo(c.id, (e.target as HTMLSelectElement).value)}
+                      title="Choose whether the output pane plays the revamped HD video or the original video">
+                <option value="__original">Original video</option>
+                {#each clipRevamps as r (r.id)}
+                  <option value={r.id}>Revamped HD · {revampLabel(r)} ({r.width}×{r.height})</option>
+                {/each}
+              </select>
+            </label>
+            <button class="small" onclick={() => {
+              const s = sourceById(c.source);
+              const target = clipRevamps.find((r) => r.id === c.video?.revamp_id) ?? clipRevamps[0];
+              if (s && target) openRevampCompare(s, target, c.id, { a: c.in_sec, b: c.out_sec });
+            }} title="Compare Original vs Revamped HD — or compare two revamped versions side-by-side (with or without sound)">Compare side-by-side…</button>
+          {:else}
+            <span class="small faint">Original video</span>
+          {/if}
+          {#if rjob}
+            <span class="chip running" title={rjob.title}>{revampProgressText(rjob)}</span>
+          {/if}
+          <button class="small" onclick={() => revampClip(c)} disabled={!sourceById(c.source)?.exists || !!rjob}
+                  title="Enhance this clip's video quality and stabilize camera shake with FlashVSR v1.1">
+            {clipRevamps.length ? "Revamp again…" : "Revamp video…"}</button>
         </div>
         {@const st = subStatus(c)}
         {@const job = subJobFor(c)}
@@ -1482,7 +1719,8 @@
                  marks={markIn !== null ? { start: markIn, end: markOut ?? markIn } : null} used={usedVideos}
                  onseek={(id, t) => seekSource(id, t)}
                  onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
-                 {hearing} onpiece={pickVersion}
+                 {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
+                 onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
                  onadd={() => (addingVideos = true)} onremove={removeVideo} onreorder={reorderVideos}
                  onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
     {/if}
@@ -1537,6 +1775,43 @@
               : "Cleaning started. It shows as a striped bar on the video's strip; when it is done the new version appears there, and its candidates under it.");
     }} />
   </Modal>
+{/if}
+{#if revamping}
+  <RevampVideoDialog
+    source={revamping.source}
+    initialStart={revamping.start}
+    initialEnd={revamping.end}
+    clipIndex={revamping.clipIndex}
+    onclose={() => (revamping = null)}
+    onqueued={(job) => {
+      revamping = null;
+      toast(`Video revamp started (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs; when done, compare side-by-side and choose Revamped HD or Original.`);
+    }}
+  />
+{/if}
+{#if comparingRevamp}
+  {@const cmp = comparingRevamp}
+  {@const cmpClip = cmp.clipId ? project?.tracks.video.find((x) => x.id === cmp.clipId) ?? null : null}
+  <RevampCompareDialog
+    versions={cmp.versions}
+    initialRight={cmp.revamp}
+    sourceId={cmp.sourceId}
+    activeRevampId={cmpClip ? (cmpClip.video?.revamp_id ?? null) : undefined}
+    modeLabel={cmpClip ? "clip" : "stretch"}
+    onclose={() => (comparingRevamp = null)}
+    onresume={resumeRevamp}
+    onuse={(chosen) => {
+      if (cmpClip) {
+        setVideo(cmpClip.id, chosen ? chosen.id : "__original");
+        toast(chosen ? `Output clip now uses Revamped HD (${revampLabel(chosen)}).` : "Output clip now uses the Original video.");
+      } else {
+        if (cmp.range) { markIn = cmp.range.a; markOut = cmp.range.b; }
+        videoChoice = chosen ? chosen.id : "__original";
+        addClip(false, chosen);
+        toast(chosen ? `Added Revamped HD (${revampLabel(chosen)}) to the output timeline.` : "Added Original video clip to the output timeline.");
+      }
+    }}
+  />
 {/if}
 {#if framingClip && sourceById(framingClip.source)}
   <Modal title="Zoom into clip {(project?.tracks.video.indexOf(framingClip) ?? 0) + 1}" onclose={() => (framing = null)}>
@@ -1651,6 +1926,7 @@
   .scrub input { width: 100%; }
   .cover { position: relative; height: 5px; background: var(--bg-sunken); border-radius: 2px; }
   .covered { position: absolute; top: 0; height: 100%; background: var(--b-color); opacity: 0.8; }
+  .revamped { position: absolute; top: 0; height: 100%; background: #9b72f2; opacity: 0.85; }
   .mark { position: absolute; top: -2px; height: 9px; min-width: 2px; background: var(--accent); opacity: 0.7; }
   .prep { flex: 1; min-height: 0; justify-content: center; }
   .grow { flex: 1; min-width: 0; }
