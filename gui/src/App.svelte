@@ -4,12 +4,14 @@
   import { onMount } from "svelte";
   import { ltr } from "./lib/bidi";
   import { links, route, shell, WORKSPACES, type Workspace } from "./lib/router.svelte";
-  import { activeJobs, addVideos, connectEvents, loadJobs, loadLibrary, nativePick, reportError, store, toast } from "./lib/state.svelte";
+  import { activeJobs, addVideos, closeLiveRevampPreview, connectEvents, livePreview, loadJobs, loadLibrary, nativePick, openLiveRevampPreview, refreshLiveRevampPreview, reportError, store, toast } from "./lib/state.svelte";
   import { api } from "./lib/api";
+  import { formatDuration } from "./lib/time";
   import FolderBrowser from "./components/FolderBrowser.svelte";
   import Icon, { type IconName } from "./components/Icon.svelte";
   import JobsDrawer from "./components/JobsDrawer.svelte";
   import ProjectChooser from "./components/ProjectChooser.svelte";
+  import RevampCompareDialog from "./edit/RevampCompareDialog.svelte";
   import { addToProject, VIDEO_DRAG } from "./media/projects";
   import Media from "./workspaces/Media.svelte";
   import Enhance from "./workspaces/Enhance.svelte";
@@ -51,12 +53,17 @@
     if (current.progress?.total_sec) return Math.round((100 * current.progress.processed_sec) / current.progress.total_sec);
     return null;
   });
-  const status = $derived(
-    current
-      ? (current.candidates ? `Tuning candidate ${current.candidates.done}/${current.candidates.total}` : current.step?.title ?? current.title) +
-          (percent !== null ? ` · ${percent} %` : "")
-      : running.length ? `${running.length} queued` : "No jobs running",
-  );
+  const status = $derived.by(() => {
+    if (!current) return running.length ? `${running.length} queued` : "No jobs running";
+    const base = current.candidates
+      ? `Tuning candidate ${current.candidates.done}/${current.candidates.total}`
+      : current.step?.title ?? current.title;
+    const pct = percent !== null ? ` · ${percent}%` : "";
+    const eta = current.progress?.eta_sec != null && current.progress.eta_sec > 1
+      ? ` · ETA ${formatDuration(current.progress.eta_sec)}`
+      : "";
+    return `${base}${pct}${eta}`;
+  });
   const timeline = $derived(
     (route.workspace === "edit" || route.workspace === "deliver") && route.parts[1] ? route.parts[1] : null,
   );
@@ -166,11 +173,21 @@
   </main>
 
   <nav class="pagebar" aria-label="Workspaces">
-    <button class="jobs" class:active={running.length > 0} title="Show the job queue" onclick={() => (shell.jobsOpen = !shell.jobsOpen)}>
-      <Icon name={current ? "loader" : "list-video"} size={15} spin={!!current} />
-      <span class="ellipsis">{status}</span>
-      {#if running.length}<span class="badge">{running.length}</span>{/if}
-    </button>
+    <div class="jobs-slot row">
+      <button class="jobs" class:active={running.length > 0} title="Show the job queue" onclick={() => (shell.jobsOpen = !shell.jobsOpen)}>
+        <Icon name={current ? "loader" : "list-video"} size={15} spin={!!current} />
+        <span class="ellipsis">{status}</span>
+        {#if running.length}<span class="badge">{running.length}</span>{/if}
+      </button>
+      {#if current?.type === "revamp_video" && current.checkpoint?.completed_blocks}
+        {@const cp = current.checkpoint}
+        <button class="small primary preview-pill"
+                title="Watch the {Math.round(cp.completed_sec)} s completed so far (block {cp.completed_blocks}/{cp.total_blocks}) side-by-side against the original"
+                onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, current.id)}>
+          Preview {Math.round(cp.completed_sec)}/{Math.round(cp.total_sec)} s…
+        </button>
+      {/if}
+    </div>
     <div class="pages">
       {#each WORKSPACES as w, i (w.id)}
         <a class="page-btn" class:on={route.workspace === w.id} href={links.workspace(w.id)}
@@ -204,6 +221,19 @@
                  onpick={switchProject} onclose={() => (switching = false)} />
 {/if}
 
+{#if livePreview.current}
+  {@const lp = livePreview.current}
+  <RevampCompareDialog
+    versions={[lp.revamp]}
+    initialRight={lp.revamp}
+    sourceId={lp.sourceId}
+    previewOnly
+    liveJobId={lp.jobId}
+    onrefresh={refreshLiveRevampPreview}
+    onclose={closeLiveRevampPreview}
+  />
+{/if}
+
 <style>
   .app { display: flex; flex-direction: column; height: 100vh; }
   .topbar {
@@ -221,10 +251,12 @@
     flex: 0 0 var(--pagebar-h); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
     padding: 0 8px; background: var(--bg-header); border-top: 1px solid var(--gap);
   }
+  .jobs-slot { justify-self: start; gap: 6px; max-width: 100%; min-width: 0; }
   .jobs {
-    justify-self: start; display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0;
     background: none; border-color: transparent; color: var(--text-faint);
   }
+  .preview-pill { flex: none; padding: 2px 8px; font-size: 11px; white-space: nowrap; }
   .jobs.active { color: var(--text-dim); }
   .jobs:hover { color: var(--text); background: var(--bg-hover); }
   .badge { background: var(--accent-dim); color: var(--text); border-radius: 8px; padding: 0 6px; font-size: 10.5px; }

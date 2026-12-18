@@ -361,6 +361,109 @@ def _materialize_output(
     return restored_mp4, manifest_path, manifest
 
 
+def _publish_live_preview(
+    *,
+    run_id: str,
+    run_dir: Path,
+    source_path: Path,
+    source_id: str,
+    start_sec: float,
+    requested_total_sec: float,
+    true_fps: float,
+    out_w: int,
+    out_h: int,
+    preset: str,
+    preset_label: str,
+    stabilize: bool,
+    white_balance: bool,
+    crop_pillarbox: bool,
+    block_sec: float,
+    tag: str | None,
+    stills_dir: str | None,
+    mouth_preserve: float | None,
+    elapsed_sec: float,
+) -> dict | None:
+    """Fast (~0.2 s) atomic stream-copy of all contiguous completed blocks + audio for live preview."""
+    plan_path = run_dir / "plan.json"
+    if not plan_path.is_file():
+        return None
+    plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+    blocks = [BlockSpec(**b) for b in plan_data.get("blocks", [])]
+    cp = load_checkpoint(run_dir)
+    if not cp or not blocks:
+        return None
+    pref_blocks, pref_frames, block_paths = contiguous_completed_prefix(
+        run_dir, blocks, cp.get("completed_blocks", []),
+    )
+    if pref_blocks <= 0 or pref_frames <= 0 or not block_paths:
+        return None
+
+    completed_sec = pref_frames / max(true_fps, 1.0)
+    total_frames = int(plan_data.get("total_frames") or sum(b.owned_frames for b in blocks))
+    tmp_vid = run_dir / "preview_video_only.mp4"
+    tmp_aud = run_dir / "preview_audio.m4a"
+    restored_mp4 = run_dir / "restored.mp4"
+    try:
+        concat_block_videos(block_paths, tmp_vid)
+        has_audio = _extract_audio(source_path, start_sec, completed_sec, tmp_aud)
+        _mux_audio(tmp_vid, tmp_aud if has_audio else None, restored_mp4)
+    finally:
+        tmp_vid.unlink(missing_ok=True)
+        tmp_aud.unlink(missing_ok=True)
+
+    manifest = {
+        "id": run_id,
+        "source_id": source_id,
+        "source_path": str(source_path),
+        "source_name": source_path.name,
+        "start_sec": round(start_sec, 4),
+        "duration_sec": round(completed_sec, 4),
+        "end_sec": round(start_sec + completed_sec, 4),
+        "requested_duration_sec": round(requested_total_sec, 4),
+        "requested_end_sec": round(start_sec + requested_total_sec, 4),
+        "fps": round(true_fps, 4),
+        "preset": preset,
+        "preset_label": preset_label,
+        "stabilize": bool(stabilize),
+        "white_balance": bool(white_balance),
+        "crop_pillarbox": bool(crop_pillarbox),
+        "block_sec": round(block_sec, 2),
+        "status": "in_progress",
+        "resumable": True,
+        "preview_rev": int(pref_blocks),
+        "anchored_faces": False,
+        "stills_dir": stills_dir,
+        "mouth_preserve": round(mouth_preserve, 2) if mouth_preserve is not None else None,
+        "attribution": [],
+        "completed_blocks": int(pref_blocks),
+        "total_blocks": len(blocks),
+        "completed_frames": int(pref_frames),
+        "total_frames": int(total_frames),
+        "tag": (tag or "").strip() or None,
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "restored_path": str(restored_mp4),
+        "before_after_path": str(run_dir / "before_after.mp4"),
+        "has_audio": has_audio,
+        "width": out_w,
+        "height": out_h,
+        "size": restored_mp4.stat().st_size,
+        "before_after_size": 0,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "stats": {},
+    }
+    write_json_atomic(run_dir / "manifest.json", manifest)
+    return {
+        "revamp_id": run_id,
+        "source_id": source_id,
+        "completed_blocks": int(pref_blocks),
+        "total_blocks": len(blocks),
+        "completed_sec": round(completed_sec, 2),
+        "total_sec": round(requested_total_sec, 2),
+        "restored_path": str(restored_mp4),
+        "preview_rev": int(pref_blocks),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Revamp a video stretch with FlashVSR v1.1.")
     p.add_argument("source", type=Path, help="Input source video path")
@@ -598,6 +701,39 @@ def main(argv: list[str] | None = None) -> int:
                 "level": "info",
                 "text": f"Checkpoint saved: block {done_b}/{total_b} ({done_f / max(true_fps, 1.0):.1f} / {tot_f / max(true_fps, 1.0):.1f} s)",
             })
+            # Publish an atomic rolling preview after each completed block (~0.2 s stream-copy)
+            # so the user can inspect completed progress side-by-side while remaining blocks run.
+            if done_b < total_b or stills_dir is not None:
+                try:
+                    cp_ev = _publish_live_preview(
+                        run_id=run_id,
+                        run_dir=run_dir,
+                        source_path=source_path,
+                        source_id=args.source_id,
+                        start_sec=float(args.start),
+                        requested_total_sec=total_sec,
+                        true_fps=true_fps,
+                        out_w=out_w,
+                        out_h=out_h,
+                        preset=args.preset,
+                        preset_label=cfg["label"],
+                        stabilize=args.stabilize,
+                        white_balance=args.white_balance,
+                        crop_pillarbox=args.crop_pillarbox,
+                        block_sec=block_sec,
+                        tag=args.tag,
+                        stills_dir=str(stills_dir) if stills_dir else None,
+                        mouth_preserve=float(args.mouth_preserve) if stills_dir else None,
+                        elapsed_sec=time.perf_counter() - t0,
+                    )
+                    if cp_ev:
+                        _emit(json_mode, {"event": "checkpoint", **cp_ev})
+                except Exception as exc:
+                    _emit(json_mode, {
+                        "event": "message",
+                        "level": "warning",
+                        "text": f"Live preview refresh skipped after block {done_b}: {exc}",
+                    })
 
         raw_restored = run_dir / "restored_video_only.mp4"
         stats = restore_nonface_flashvsr(

@@ -4,7 +4,7 @@
   import { api, type Job } from "../lib/api";
   import { links } from "../lib/router.svelte";
   import Icon from "./Icon.svelte";
-  import { reportError, store } from "../lib/state.svelte";
+  import { openLiveRevampPreview, reportError, store } from "../lib/state.svelte";
   import { formatDuration } from "../lib/time";
 
   let { filter }: { filter?: (j: Job) => boolean } = $props();
@@ -116,6 +116,14 @@
         <span class="spacer"></span>
         {#if secs !== null}<span class="faint small">{formatDuration(secs)}</span>{/if}
         {#if j.state === "running"}
+          {#if j.type === "revamp_video" && j.checkpoint?.completed_blocks}
+            {@const cp = j.checkpoint}
+            <button class="small primary"
+                    title="Watch the {Math.round(cp.completed_sec)} s completed so far side-by-side against the original while the rest keeps revamping"
+                    onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, j.id)}>
+              Preview so far ({Math.round(cp.completed_sec)}/{Math.round(cp.total_sec)} s)…
+            </button>
+          {/if}
           <button class="small danger" disabled={j.cancel_requested} onclick={() => api.cancel(j.id).catch(reportError)}>Cancel</button>
         {:else if j.state === "queued"}
           <button class="small danger" title="Take it off the queue" onclick={() => api.removeJob(j.id).catch(reportError)}>Remove</button>
@@ -148,6 +156,20 @@
           {#if j.progress?.speed}<span class="faint">{j.progress.speed}</span>{/if}
         </div>
         <progress class:indeterminate={f === null} max="1" value={f ?? undefined}></progress>
+        {#if j.type === "revamp_video"}
+          {#if j.checkpoint?.completed_blocks}
+            {@const cp = j.checkpoint}
+            <div class="row small">
+              <span class="ok">✓ {cp.completed_blocks}/{cp.total_blocks} checkpoint blocks saved · {Math.round(cp.completed_sec)} of {Math.round(cp.total_sec)} s ready to preview</span>
+              <span class="spacer"></span>
+              <button class="link small" onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, j.id)}>Open side-by-side preview…</button>
+            </div>
+          {:else}
+            <div class="faint small">
+              Checkpointing every {j.meta?.block_sec ?? 10} s — first preview snippet will become viewable here as soon as block 1 finishes.
+            </div>
+          {/if}
+        {/if}
       {/if}
       {#if j.error && j.state !== "done"}<div class="error-box small">{j.error}</div>{/if}
       {#if open[j.id]}

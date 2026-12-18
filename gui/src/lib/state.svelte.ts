@@ -1,5 +1,5 @@
 // App-wide state: the open project and the job list, kept live over SSE.
-import { api, type Job, type Library, type Output, type Source } from "./api";
+import { api, type Job, type Library, type Output, type Source, type VideoRevamp } from "./api";
 import { shell } from "./router.svelte";
 
 export interface ToastAction {
@@ -70,6 +70,18 @@ function upsert(job: Job | { id: string; removed: true }) {
     if (job.state === "done") toast(`Finished: ${job.title}`);
     else if (job.state === "failed") toast(`Failed: ${job.title}`, "error");
     void loadLibrary();
+  } else if (
+    job.state === "running" &&
+    job.type === "revamp_video" &&
+    job.checkpoint?.completed_blocks &&
+    !(before?.checkpoint?.completed_blocks)
+  ) {
+    const cp = job.checkpoint;
+    toast(
+      `First revamp snippet ready: ${Math.round(cp.completed_sec)} of ${Math.round(cp.total_sec)} s (block ${cp.completed_blocks}/${cp.total_blocks})`,
+      "info",
+      { label: "Preview so far…", run: () => void openLiveRevampPreview(cp.revamp_id, cp.source_id, job.id) },
+    );
   }
 }
 
@@ -127,7 +139,7 @@ export function activeJobs() {
   return store.jobs.filter((j) => j.state === "running" || j.state === "queued");
 }
 
-/** Queue preparing (editing copy, thumbnails, waveform) for the videos not prepared or
+/** Queue preparing (editing copy, thumbnails, waveform, scene changes) for the videos not prepared or
  *  being prepared yet; returns how many were queued. */
 export async function prepareVideos(sources: Source[]): Promise<number> {
   const busy = new Set(
@@ -136,13 +148,69 @@ export async function prepareVideos(sources: Source[]): Promise<number> {
   const todo = sources.filter((s) => s.exists && !(s.prep?.proxy && s.prep?.thumbs) && !busy.has(s.id));
   for (const s of todo) {
     try {
-      await api.submit({ type: "prep", source_id: s.id });
+      await api.submit({ type: "prep", source_id: s.id, kinds: ["proxy", "thumbs", "peaks", "scenes"] });
     } catch (e) {
       reportError(e);
     }
   }
   if (todo.length) toast(`Preparing ${todo.length} video${todo.length === 1 ? "" : "s"} for editing, one after another`, "info",
     { label: "Show queue", run: () => (shell.jobsOpen = true) });
+  return todo.length;
+}
+
+export const livePreview = $state<{
+  current: { revamp: VideoRevamp; sourceId: string; jobId: string } | null;
+}>({ current: null });
+
+export async function openLiveRevampPreview(revampId: string, sourceId: string, jobId: string) {
+  try {
+    const revamp = await api.revamp(revampId);
+    livePreview.current = { revamp, sourceId, jobId };
+  } catch (e) {
+    reportError(e);
+  }
+}
+
+export async function refreshLiveRevampPreview(): Promise<VideoRevamp | null> {
+  const cur = livePreview.current;
+  if (!cur) return null;
+  try {
+    const revamp = await api.revamp(cur.revamp.id);
+    livePreview.current = { ...cur, revamp };
+    return revamp;
+  } catch (e) {
+    reportError(e);
+    return null;
+  }
+}
+
+export function closeLiveRevampPreview() {
+  livePreview.current = null;
+}
+
+/** Queue fast scene-change detection for one or more videos. */
+export async function findScenesFor(sources: Source[]): Promise<number> {
+  const busy = new Set(
+    store.jobs
+      .filter((j) => j.type === "prep" && (j.state === "queued" || j.state === "running") && (j.meta?.kinds ?? []).includes("scenes"))
+      .map((j) => j.meta?.source_id),
+  );
+  const todo = sources.filter((s) => s.exists && !busy.has(s.id));
+  for (const s of todo) {
+    try {
+      await api.submit({ type: "prep", source_id: s.id, kinds: ["scenes"] });
+    } catch (e) {
+      reportError(e);
+    }
+  }
+  if (todo.length) {
+    toast(
+      todo.length === 1
+        ? `Finding scene changes in ${todo[0].name}…`
+        : `Finding scene changes in ${todo.length} videos…`,
+      "info",
+    );
+  }
   return todo.length;
 }
 

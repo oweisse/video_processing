@@ -511,3 +511,77 @@ def test_face_anchoring_api_preview_analysis_and_library_attribution(tmp_path: P
         assert "anchor-faces apply" in disp_ap
         assert "--analysis_id ana_abc123" in disp_ap
 
+
+def test_live_in_progress_revamp_preview_api_and_job_checkpoint_event(tmp_path: Path, monkeypatch):
+    from video_audio_cleaner.gui.jobs import JobQueue
+
+    monkeypatch.setenv("VAC_GUI_SETTINGS", str(tmp_path / "settings.json"))
+    src = tmp_path / "ceremony.mp4"
+    src.write_bytes(b"fake-video")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    lib = library_mod.Library(out_dir)
+    lib.gui_dir.mkdir(parents=True, exist_ok=True)
+    (lib.gui_dir / "sources.json").write_text(json.dumps([str(src)]), encoding="utf-8")
+    sid = library_mod.path_id(str(src))
+
+    run_dir = out_dir / "_video_revamp" / "rev_live_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "restored.mp4").write_bytes(b"live-mp4-block-2")
+    (run_dir / "manifest.json").write_text(json.dumps({
+        "id": "rev_live_1",
+        "source_id": sid,
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 600.0,
+        "duration_sec": 20.0,
+        "end_sec": 620.0,
+        "requested_duration_sec": 120.0,
+        "requested_end_sec": 720.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "stabilize": True,
+        "white_balance": True,
+        "status": "in_progress",
+        "preview_rev": 2,
+        "completed_blocks": 2,
+        "total_blocks": 12,
+        "restored_path": str(run_dir / "restored.mp4"),
+        "before_after_path": str(run_dir / "before_after.mp4"),
+        "width": 1568,
+        "height": 1216,
+    }), encoding="utf-8")
+
+    # Verify JobQueue handles `checkpoint` events and invokes `on_checkpoint`
+    seen = []
+    q = JobQueue(on_checkpoint=lambda j: seen.append(j["checkpoint"]["preview_rev"]))
+    fake_job = {"messages": [], "windows_done": []}
+    handled = q._handle(fake_job, {
+        "event": "checkpoint",
+        "revamp_id": "rev_live_1",
+        "source_id": sid,
+        "completed_blocks": 2,
+        "total_blocks": 12,
+        "completed_sec": 20.0,
+        "total_sec": 120.0,
+        "restored_path": str(run_dir / "restored.mp4"),
+        "preview_rev": 2,
+    })
+    assert handled is True
+    assert fake_job["checkpoint"]["completed_blocks"] == 2
+    assert seen == [2]
+
+    app = create_app(output_dir=str(out_dir))
+    with TestClient(app) as client:
+        r = client.get("/api/video-revamp/rev_live_1", headers={"x-vac": "1"})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["status"] == "in_progress"
+        assert data["preview_rev"] == 2
+        assert data["has_before_after"] is False
+        assert data["duration_sec"] == 20.0
+        assert data["requested_duration_sec"] == 120.0
+        assert client.get("/api/video-revamp/does_not_exist", headers={"x-vac": "1"}).status_code == 404
+
+

@@ -5,7 +5,8 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { media, type VideoRevamp } from "../lib/api";
   import { revampLabel } from "../lib/edit";
-  import { formatClock } from "../lib/time";
+  import { store } from "../lib/state.svelte";
+  import { formatClock, formatDuration } from "../lib/time";
   import Icon from "../components/Icon.svelte";
 
   type ViewMode = "side_by_side" | "left" | "right";
@@ -18,6 +19,9 @@
     sourceId,
     activeRevampId = undefined,
     modeLabel = "clip",
+    previewOnly = false,
+    liveJobId = null,
+    onrefresh,
     onclose,
     onuse,
     onanchor,
@@ -30,8 +34,12 @@
     /** When inspecting an output clip: revamp.id if using a revamp, null if using original; undefined from Source. */
     activeRevampId?: string | null;
     modeLabel?: "clip" | "stretch";
+    /** Read-only live preview of an actively running checkpointed revamp. */
+    previewOnly?: boolean;
+    liveJobId?: string | null;
+    onrefresh?: () => Promise<VideoRevamp | null>;
     onclose: () => void;
-    onuse: (chosen: VideoRevamp | null) => void;
+    onuse?: (chosen: VideoRevamp | null) => void;
     onanchor?: (r: VideoRevamp) => void;
     onresume?: (r: VideoRevamp) => void;
   } = $props();
@@ -105,10 +113,42 @@
   );
   const useDualSync = $derived(view === "side_by_side" && !useSinglePrebuilt);
 
+  let refreshing = $state(false);
+  const liveJob = $derived(liveJobId ? store.jobs.find((j) => j.id === liveJobId) ?? null : null);
+  const liveHasNewer = $derived.by(() => {
+    if (!liveJob || !rightRevamp) return false;
+    const shownRev = rightRevamp.preview_rev ?? rightRevamp.completed_blocks ?? 0;
+    const jobRev = liveJob.checkpoint?.preview_rev ?? liveJob.checkpoint?.completed_blocks ?? 0;
+    if (jobRev > shownRev) return true;
+    return rightRevamp.status === "in_progress" && liveJob.state === "done";
+  });
+
+  async function doRefresh() {
+    if (!onrefresh || refreshing) return;
+    refreshing = true;
+    try {
+      const keepPlay = playing;
+      const keepTime = localTime;
+      singleEl?.pause();
+      leftEl?.pause();
+      rightEl?.pause();
+      playing = false;
+      const updated = await onrefresh();
+      if (updated) {
+        pendingSeek = keepTime;
+        resumeAfterChange = keepPlay;
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
   function mediaFor(r: VideoRevamp | null) {
     if (r) {
+      const rev = r.preview_rev ?? r.completed_blocks ?? 0;
+      const base = media.file(r.restored_path);
       return {
-        url: media.file(r.restored_path),
+        url: rev ? `${base}&v=${rev}` : base,
         offset: Math.max(0, windowRange.start - r.start_sec),
       };
     }
@@ -378,6 +418,33 @@
       </button>
     </div>
 
+    {#if previewOnly || rightRevamp?.status === "in_progress"}
+      {@const liveR = rightRevamp ?? initialRight}
+      {@const doneS = Math.round(liveR.duration_sec)}
+      {@const reqS = Math.round(liveR.requested_duration_sec ?? liveR.duration_sec)}
+      {@const livePct = liveJob?.progress?.total_sec ? Math.min(99, Math.round((100 * liveJob.progress.processed_sec) / liveJob.progress.total_sec)) : null}
+      {@const liveEta = liveJob?.progress?.eta_sec != null && liveJob.progress.eta_sec > 1 ? formatDuration(liveJob.progress.eta_sec) : null}
+      <div class="live-bar row">
+        <span class="chip running">{liveJob?.state === "done" ? "complete" : "live preview"}</span>
+        <span class="small">
+          {#if liveJob?.state === "done" && liveR.status === "in_progress"}
+            Revamp finished! Click Refresh to load the full {reqS} s output.
+          {:else}
+            Showing <strong>{doneS} of {reqS} s</strong>
+            {#if liveR.completed_blocks && liveR.total_blocks} (block {liveR.completed_blocks}/{liveR.total_blocks}){/if}
+            {#if liveJob?.state === "running" && livePct !== null} · overall <strong>{livePct}%</strong>{liveEta ? ` (ETA ${liveEta})` : ""}{/if}
+            {#if liveHasNewer && liveJob?.checkpoint} · <strong class="ok">block {liveJob.checkpoint.completed_blocks}/{liveJob.checkpoint.total_blocks} ({Math.round(liveJob.checkpoint.completed_sec)} s) ready!</strong>{/if}
+          {/if}
+        </span>
+        <span class="spacer"></span>
+        {#if onrefresh}
+          <button type="button" class="small" class:primary={liveHasNewer} disabled={refreshing} onclick={doRefresh}>
+            {refreshing ? "Refreshing…" : liveHasNewer ? "↻ Load new blocks" : "↻ Refresh"}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     {#if windowRange.disjoint}
       <div class="warn small">These two revamped versions do not overlap in time — choose two versions that cover the same stretch to compare side-by-side.</div>
     {/if}
@@ -471,30 +538,37 @@
     <footer class="dlg-foot row">
       <span class="faint small"><kbd>Space</kbd> play/pause · <kbd>M</kbd> sound on/off · <kbd>←</kbd>/<kbd>→</kbd> ±1 s</span>
       <span class="spacer"></span>
-      {#if onanchor && anchorTarget}
-        <button type="button" onclick={() => { const t = anchorTarget; dialogEl?.close(); onanchor(t); }}
-                title="Run still-photo-anchored face restoration on this revamped HD video (lets you verify photo matches first)">
-          Anchor faces from photos…
-        </button>
-      {/if}
-      {#if onresume && (rightRevamp?.resumable || leftRevamp?.resumable)}
-        {@const resumableTarget = rightRevamp?.resumable ? rightRevamp : leftRevamp!}
-        <button type="button" onclick={() => { onresume(resumableTarget); dialogEl?.close(); }}>
-          Resume partial ({Math.round(resumableTarget.duration_sec)}/{Math.round(resumableTarget.requested_duration_sec ?? resumableTarget.duration_sec)} s)…
-        </button>
-      {/if}
-      <button type="button" onclick={() => { onuse(null); dialogEl?.close(); }}>
-        {verb} Original
-      </button>
-      {#if leftRevamp && leftRevamp.id !== rightRevamp?.id}
-        <button type="button" class="primary" onclick={() => { onuse(leftRevamp); dialogEl?.close(); }}>
-          {verb} Left ({revampLabel(leftRevamp)})
-        </button>
-      {/if}
-      {#if rightRevamp}
-        <button type="button" class="primary" onclick={() => { onuse(rightRevamp); dialogEl?.close(); }}>
-          {verb} {leftRevamp && leftRevamp.id !== rightRevamp.id ? `Right (${revampLabel(rightRevamp)})` : `Revamped HD (${revampLabel(rightRevamp)})`}
-        </button>
+      {#if previewOnly || rightRevamp?.status === "in_progress"}
+        <span class="faint small">Running in the background — close anytime without interrupting the revamp.</span>
+        <button type="button" class="primary" onclick={() => dialogEl?.close()}>Close</button>
+      {:else}
+        {#if onanchor && anchorTarget}
+          <button type="button" onclick={() => { const t = anchorTarget; dialogEl?.close(); onanchor(t); }}
+                  title="Run still-photo-anchored face restoration on this revamped HD video (lets you verify photo matches first)">
+            Anchor faces from photos…
+          </button>
+        {/if}
+        {#if onresume && (rightRevamp?.resumable || leftRevamp?.resumable)}
+          {@const resumableTarget = rightRevamp?.resumable ? rightRevamp : leftRevamp!}
+          <button type="button" onclick={() => { onresume(resumableTarget); dialogEl?.close(); }}>
+            Resume partial ({Math.round(resumableTarget.duration_sec)}/{Math.round(resumableTarget.requested_duration_sec ?? resumableTarget.duration_sec)} s)…
+          </button>
+        {/if}
+        {#if onuse}
+          <button type="button" onclick={() => { onuse(null); dialogEl?.close(); }}>
+            {verb} Original
+          </button>
+          {#if leftRevamp && leftRevamp.id !== rightRevamp?.id}
+            <button type="button" class="primary" onclick={() => { onuse(leftRevamp); dialogEl?.close(); }}>
+              {verb} Left ({revampLabel(leftRevamp)})
+            </button>
+          {/if}
+          {#if rightRevamp}
+            <button type="button" class="primary" onclick={() => { onuse(rightRevamp); dialogEl?.close(); }}>
+              {verb} {leftRevamp && leftRevamp.id !== rightRevamp.id ? `Right (${revampLabel(rightRevamp)})` : `Revamped HD (${revampLabel(rightRevamp)})`}
+            </button>
+          {/if}
+        {/if}
       {/if}
     </footer>
   </div>
@@ -540,6 +614,13 @@
     overflow: auto;
   }
   .toolbar { gap: 8px; flex-wrap: wrap; }
+  .live-bar {
+    gap: 8px;
+    padding: 6px 10px;
+    background: color-mix(in srgb, #9b72f2 12%, var(--bg-raised));
+    border: 1px solid color-mix(in srgb, #9b72f2 45%, var(--border));
+    border-radius: var(--radius);
+  }
   .picker { gap: 5px; }
   .picker select { max-width: 260px; font-size: 11.5px; padding: 3px 6px; }
   .seg { gap: 0; }

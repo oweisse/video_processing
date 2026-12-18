@@ -199,7 +199,7 @@ export function audioFor(o: Output | null, gain = 0): ClipAudio | null {
 export function coveringRevamps(source: Pick<Source, "revamps"> | null, inSec: number, outSec: number): VideoRevamp[] {
   if (!source?.revamps?.length) return [];
   return source.revamps
-    .filter((r) => r.exists && r.start_sec <= inSec + 0.08 && r.start_sec + r.duration_sec >= outSec - 0.08)
+    .filter((r) => r.exists && r.status !== "in_progress" && r.start_sec <= inSec + 0.08 && r.start_sec + r.duration_sec >= outSec - 0.08)
     .sort((a, b) => (b.created ?? "").localeCompare(a.created ?? ""));
 }
 
@@ -214,10 +214,11 @@ export function revampLabel(
 ): string {
   const parts = [r.preset_label || "Revamped"];
   if (r.stabilize) parts.push("stabilized");
-  if (r.status === "partial") {
+  if (r.status === "partial" || r.status === "in_progress") {
     const done = Math.round(r.duration_sec ?? 0);
     const req = Math.round(r.requested_duration_sec ?? done);
-    parts.push(req > done ? `partial ${done}/${req}s` : "partial");
+    const word = r.status === "in_progress" ? "live preview" : "partial";
+    parts.push(req > done ? `${word} ${done}/${req}s` : word);
   }
   const hasFacesInTag = Boolean(r.tag && /face|anchor/i.test(r.tag));
   if (r.anchored_faces && !hasFacesInTag) parts.push("anchored faces");

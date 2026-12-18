@@ -4,11 +4,12 @@
   // it. With a player (`onseek`), a click moves the playhead and a drag marks a span
   // (`onrange`), showing the frame under the mouse as it goes; without one, a click opens the whole video at that
   // moment and a drag starts a new clean of that range.
-  import { api, media, type Source, type VideoRevamp } from "../lib/api";
+  import { api, media, type SceneCut, type Source, type VideoRevamp } from "../lib/api";
   import Filmstrip from "../components/Filmstrip.svelte";
   import { href, links } from "../lib/router.svelte";
   import { deleteVersion, renameVersion } from "../media/versions";
   import { revampLabel } from "../lib/edit";
+  import { sceneBoundsAt, snapToCut } from "../lib/scenes";
   import { formatClock } from "../lib/time";
   import { pieces, versionName, type Piece } from "../media/pieces";
   import { newCleanHref, pieceHref } from "./nav";
@@ -16,7 +17,7 @@
   let {
     source, current = null, currentRevamp = null, strip = 34, time = null, selection = null, onseek, onrange,
     compact = false, openPieces = true, onpiece, onrevamp, onrevampcompare, onrevampanchor, onrevampresume, onrevampdelete, tunedLane = !compact,
-    pending = [], pendingRevamps = [], view = null, onversion,
+    pending = [], pendingRevamps = [], scenes = [], view = null, onversion,
   }: {
     source: Source;
     current?: string | null;
@@ -36,7 +37,8 @@
     onrevampdelete?: (revampId: string) => void; // deleted from right-click menu
     tunedLane?: boolean; // show tuned windows (their candidates) under the cleaned lane
     pending?: { start: number; end: number; label: string }[]; // cleans queued or running
-    pendingRevamps?: { start: number; end: number; label: string }[]; // video revamps queued or running
+    pendingRevamps?: { start: number; end: number; label: string; onpreview?: () => void }[]; // video revamps queued or running
+    scenes?: SceneCut[]; // detected scene-change timestamps shown as yellow vertical lines
     view?: { start: number; end: number } | null; // zoomed in: the stretch shown (else the whole video)
     /** A version was renamed (to {file, path}) or deleted (null) from its right-click menu. */
     onversion?: (oldFile: string, now: { file: string; path: string } | null) => void;
@@ -70,7 +72,7 @@
   const list = $derived(pieces(source));
   const revampList = $derived(
     [...(source.revamps ?? [])]
-      .filter((r) => r.exists)
+      .filter((r) => r.exists && r.status !== "in_progress")
       .sort((a, b) => a.start_sec - b.start_sec || (b.created ?? "").localeCompare(a.created ?? "")),
   );
   const total = $derived(source.probe?.duration_sec ?? Math.max(1, ...list.map((p) => p.end), ...revampList.map((r) => r.end_sec)));
@@ -107,11 +109,20 @@
   const ROW = $derived(compact ? 15 : 11); // compact rows (Edit) carry readable version names
 
   let bar: HTMLDivElement;
-  let drag = $state<{ a: number; b: number; x: number; moved: boolean; range: boolean; link: string | null; piece: string | null; revamp: string | null } | null>(null);
+  let drag = $state<{ a: number; b: number; x: number; moved: boolean; range: boolean; link: string | null; piece: string | null; revamp: string | null; snapped: boolean } | null>(null);
   const at = (ev: PointerEvent) => {
     const r = bar.getBoundingClientRect();
     return Math.max(0, Math.min(total, v0 + ((ev.clientX - r.left) / r.width) * (v1 - v0)));
   };
+  const snapPxSec = () => {
+    const w = bar?.getBoundingClientRect().width || 1;
+    return (7 / w) * (v1 - v0);
+  };
+  function maybeSnap(t: number, ev: PointerEvent) {
+    if (!scenes.length || ev.altKey) return { t, snapped: false };
+    return snapToCut(t, scenes, snapPxSec());
+  }
+  const scenesInView = $derived(scenes.filter((c) => c.t >= v0 && c.t <= v1));
   function down(ev: PointerEvent) {
     // Only the main button seeks and drags; a right-click opens a version's menu (context()).
     if (ev.button !== 0) return;
@@ -123,22 +134,34 @@
     const piece = block?.dataset.key ?? null;
     if (link && !onseek) return;
     bar.setPointerCapture(ev.pointerId);
-    const t = at(ev);
-    drag = { a: t, b: t, x: ev.clientX, moved: false, range: true, link, piece, revamp };
-    if (!(piece && onpiece) && !(revamp && onrevamp)) onseek?.(t);
+    const rawT = at(ev);
+    const sn = ev.shiftKey ? { t: rawT, snapped: false } : maybeSnap(rawT, ev);
+    drag = { a: sn.t, b: sn.t, x: ev.clientX, moved: false, range: true, link, piece, revamp, snapped: sn.snapped };
+    if (!(piece && onpiece) && !(revamp && onrevamp) && !ev.shiftKey) onseek?.(sn.t);
   }
   function move(ev: PointerEvent) {
     if (!drag) return;
-    drag.b = at(ev);
+    const sn = maybeSnap(at(ev), ev);
+    drag.b = sn.t;
+    drag.snapped = sn.snapped;
     if (Math.abs(ev.clientX - drag.x) > 3) drag.moved = true;
     if (drag.moved || (!(drag.piece && onpiece) && !(drag.revamp && onrevamp))) onseek?.(drag.b);
   }
-  function up() {
+  function up(ev: PointerEvent) {
     if (!drag) return;
     const { range, moved, link, piece, revamp } = drag;
     const a = Math.min(drag.a, drag.b), b = Math.max(drag.a, drag.b);
     drag = null;
     if (!range) return;
+    // Shift-click anywhere in a scene selects the full stretch between the surrounding yellow scene lines.
+    if (!moved && ev.shiftKey && scenes.length && onrange) {
+      const bounds = sceneBoundsAt(a, scenes, total);
+      if (bounds.end - bounds.start >= 0.2) {
+        onrange(bounds.start, bounds.end);
+        onseek?.(bounds.start);
+        return;
+      }
+    }
     if (!moved && revamp && onrevamp) {
       const r = revampList.find((x) => x.id === revamp);
       if (r) onrevamp(r, a);
@@ -238,10 +261,13 @@
   {/if}
   <div class="track" bind:this={bar} role="presentation" onpointerdown={down} onpointermove={move} onpointerup={up} oncontextmenu={context}
        title={onseek
-         ? `Click to jump · click and drag to choose a span${openPieces ? " · click a piece to open it" : ""}`
+         ? `Click to jump · drag to choose a span${scenes.length ? " (snaps to yellow scene cuts; hold ⌥ to free-drag · ⇧-click selects a whole scene)" : ""}${openPieces ? " · click a piece to open it" : ""}`
          : "Click to watch the whole video from there · drag to clean that range · click a piece to open it"}>
     <div class="film">
       <Filmstrip {source} height={strip} start={v0} end={view ? v1 : null} />
+      {#each scenesInView as c (c.t)}
+        <div class="scene-cut" style="left:{pct(c.t)}%;opacity:{Math.min(1, 0.55 + c.score * 0.55).toFixed(2)}"></div>
+      {/each}
       {#if shown}
         <div class="shade" style={box(v0, shown.start)}></div>
         <div class="shade" style={box(shown.end, v1)}></div>
@@ -251,9 +277,19 @@
     {#if revampRows || pendingRevampsShown.length}
     <div class="lane" style="height:{(revampRows + (pendingRevampsShown.length ? 1 : 0)) * ROW + 4}px">
       {#each pendingRevampsShown as job, k (k)}
-        <div class="block pending-revamp" title="{job.label}: revamping…"
-             style="{blockStyle(job.start, job.end)};top:{revampRows * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
-             style:font-size={compact ? "10px" : null}>{job.label}</div>
+        {#if job.onpreview}
+          <div class="block pending-revamp clickable" role="button" tabindex="-1"
+               title="{job.label} · click to preview completed blocks side-by-side"
+               style="{blockStyle(job.start, job.end)};top:{revampRows * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
+               style:font-size={compact ? "10px" : null}
+               onpointerdown={(e) => e.stopPropagation()}
+               onclick={(e) => { e.stopPropagation(); job.onpreview?.(); }}
+               onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); job.onpreview?.(); } }}>{job.label}</div>
+        {:else}
+          <div class="block pending-revamp" title="{job.label}: revamping…"
+               style="{blockStyle(job.start, job.end)};top:{revampRows * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
+               style:font-size={compact ? "10px" : null}>{job.label}</div>
+        {/if}
       {/each}
       {#each revampsPacked as { p: item, row } (item.r.id)}
         {@const r = item.r}
@@ -312,7 +348,7 @@
     {#if drag?.range && drag.moved}
       {@const a = Math.min(drag.a, drag.b)}
       {@const b = Math.max(drag.a, drag.b)}
-      <div class="range" style={box(a, b)}><span>{formatClock(a, false)}–{formatClock(b, false)}</span></div>
+      <div class="range" class:snapped={drag.snapped} style={box(a, b)}><span>{formatClock(a, false)}–{formatClock(b, false)}{drag.snapped ? " ⌖" : ""}</span></div>
     {/if}
     {#if hovered && !drag && source.probe?.video}
       {@const mid = (hovered.start + hovered.end) / 2}
@@ -334,6 +370,14 @@
   .labels span { display: flex; align-items: center; }
   .track { position: relative; flex: 1; display: flex; flex-direction: column; gap: 2px; padding-bottom: 14px; cursor: crosshair; user-select: none; }
   .film { position: relative; overflow: hidden; }
+  .scene-cut {
+    position: absolute; top: 0; bottom: 0; width: 1.5px; margin-left: -0.75px;
+    background: #f5c842; box-shadow: 0 0 2px rgb(0 0 0 / 0.9); z-index: 2; pointer-events: none;
+  }
+  .scene-cut::before {
+    content: ""; position: absolute; top: 0; left: -2.25px; width: 6px; height: 3px;
+    background: #f5c842; border-radius: 0 0 2px 2px;
+  }
   .shade { position: absolute; top: 0; bottom: 0; background: rgb(0 0 0 / 0.6); pointer-events: none; }
   .span { position: absolute; top: 0; bottom: 0; outline: 2px solid var(--select); outline-offset: -1px; pointer-events: none; }
   .preview {
@@ -363,12 +407,17 @@
     background: repeating-linear-gradient(135deg, #9b72f2 0 6px, transparent 6px 12px);
     border: 1px solid #9b72f2; color: var(--text); opacity: 0.92; pointer-events: none;
   }
+  .block.pending-revamp.clickable {
+    pointer-events: auto; cursor: pointer;
+  }
+  .block.pending-revamp.clickable:hover { opacity: 1; border-color: #fff; }
   .block.on { opacity: 1; outline: 2px solid var(--select); outline-offset: 0; z-index: 1; }
   .range {
     position: absolute; top: 0; bottom: 14px; z-index: 2; background: color-mix(in srgb, var(--accent) 25%, transparent);
     border: 1px solid var(--accent); pointer-events: none;
   }
   .range.sel { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+  .range.snapped { border-color: #f5c842; }
   .playhead { position: absolute; top: 0; bottom: 14px; width: 1.5px; margin-left: -0.75px; background: var(--playhead); z-index: 3; pointer-events: none; }
   .range span { position: absolute; top: -1px; left: 2px; font-size: 10px; white-space: nowrap; }
   .ticks { position: absolute; left: 0; right: 0; bottom: 0; height: 12px; overflow: hidden; }

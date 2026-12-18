@@ -127,7 +127,21 @@ def read_peaks(path):
     return per_sec, np.frombuffer(data[16:16 + 2 * n], dtype=np.int8).reshape(n, 2)
 
 
-KINDS = {"proxy": proxy, "thumbs": thumbs, "peaks": peaks}
+def scenes(source, out, duration=None):
+    """Detect visual scene changes (fast 64x48 @ 10 fps scan; reuses 540p proxy when present)."""
+    from .progress import ProgressReporter
+    from .scenes import detect_scenes, write_scenes_file
+    out = Path(out)
+    # Reuse the lightweight 540p editing proxy if it already exists beside cache/scenes/
+    proxy_cand = out.parent.parent / "proxy" / f"{out.stem}.mp4"
+    scan_input = proxy_cand if proxy_cand.is_file() else Path(source)
+    reporter = ProgressReporter("Scenes", duration)
+    payload = detect_scenes(scan_input, duration=duration, progress_cb=reporter.update)
+    write_scenes_file(out, payload)
+    reporter.finish()
+
+
+KINDS = {"proxy": proxy, "thumbs": thumbs, "peaks": peaks, "scenes": scenes}
 
 
 def build_parser():
@@ -148,7 +162,8 @@ def targets(cache, source_id):
     cache = Path(cache)
     return {"proxy": cache / "proxy" / f"{source_id}.mp4",
             "thumbs": cache / "thumbs" / source_id,
-            "peaks": cache / "peaks" / f"{source_id}.peaks"}
+            "peaks": cache / "peaks" / f"{source_id}.peaks",
+            "scenes": cache / "scenes" / f"{source_id}.json"}
 
 
 def main(argv=None):
@@ -162,7 +177,8 @@ def main(argv=None):
             for i, kind in enumerate(kinds, 1):
                 print_step(i, len(kinds), {"proxy": "Making the editing proxy",
                                            "thumbs": "Making thumbnails",
-                                           "peaks": "Reading the waveform"}[kind])
+                                           "peaks": "Reading the waveform",
+                                           "scenes": "Finding scene changes"}[kind])
                 out[kind].parent.mkdir(parents=True, exist_ok=True)
                 KINDS[kind](args.source, out[kind], duration)
                 print_success(f"{kind} ready")

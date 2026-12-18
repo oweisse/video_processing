@@ -2,13 +2,14 @@
   // Every video of this timeline as a strip of frames with its cleaned stretches: click to
   // look at a moment in the Source viewer, drag to choose a clip
   // (docs/stitch-and-size-budget-plan.md, "pick clips").
-  import type { Source, VideoRevamp } from "../lib/api";
+  import type { SceneCut, Source, VideoRevamp } from "../lib/api";
   import { ltr } from "../lib/bidi";
   import { formatDuration } from "../lib/time";
   import Icon from "../components/Icon.svelte";
   import PieceBar from "../enhance/PieceBar.svelte";
   import { outputKey, type Piece } from "../media/pieces";
-  import { prepareVideos, store } from "../lib/state.svelte";
+  import { filterCuts, type SceneSensitivity } from "../lib/scenes";
+  import { findScenesFor, openLiveRevampPreview, prepareVideos, store } from "../lib/state.svelte";
   import { formatClock } from "../lib/time";
   import { loadPref, savePref } from "../lib/prefs";
 
@@ -32,12 +33,22 @@
         const pct = j.progress?.total_sec ? ` ${Math.min(99, Math.round((100 * j.progress.processed_sec) / j.progress.total_sec))}%` : "";
         const verb = j.type === "anchor_faces" ? "anchoring faces" : "revamping";
         const waitVerb = j.type === "anchor_faces" ? "waiting to anchor faces" : "waiting to revamp";
-        return { start, end: start + length,
-                 label: `${j.state === "running" ? `${verb}${pct}` : waitVerb} ${formatClock(start, false)}–${formatClock(start + length, false)}` };
+        const cp = j.type === "revamp_video" ? j.checkpoint : null;
+        const previewNote = cp?.completed_blocks ? ` · preview ${Math.round(cp.completed_sec)}s` : "";
+        return {
+          start,
+          end: start + length,
+          label: `${j.state === "running" ? `${verb}${pct}${previewNote}` : waitVerb} ${formatClock(start, false)}–${formatClock(start + length, false)}`,
+          onpreview: cp?.completed_blocks ? () => void openLiveRevampPreview(cp.revamp_id, cp.source_id, j.id) : undefined,
+        };
       });
   }
 
-  let { videos, current, time, marks, hearing, selectedRevamp = null, used, onseek, onrange, onpiece, onrevamp, onrevampcompare, onrevampanchor, onrevampresume, onrevampdelete, onadd, onremove, onreorder, onversion, single = false }: {
+  let {
+    videos, current, time, marks, hearing, selectedRevamp = null, used,
+    scenesBySource = {}, showScenes = true, sceneSens = "normal", onsceneshow, onscenesens,
+    onseek, onrange, onpiece, onrevamp, onrevampcompare, onrevampanchor, onrevampresume, onrevampdelete, onadd, onremove, onreorder, onversion, single = false,
+  }: {
     single?: boolean; // just the strips (one video's, under the full-window Source player): no header
     videos: Source[];
     current: string | null;
@@ -45,6 +56,11 @@
     marks: { start: number; end: number } | null;
     hearing: string | null; // the cleaned output heard in the Source viewer
     selectedRevamp?: string | null;
+    scenesBySource?: Record<string, SceneCut[]>;
+    showScenes?: boolean;
+    sceneSens?: SceneSensitivity;
+    onsceneshow?: (v: boolean) => void;
+    onscenesens?: (s: SceneSensitivity) => void;
     onpiece: (id: string, p: Piece, t: number) => void;
     onrevamp?: (id: string, r: VideoRevamp, t: number) => void;
     onrevampcompare?: (id: string, r: VideoRevamp) => void;
@@ -62,7 +78,14 @@
 
   // Videos still to prepare (not prepared, and not already queued for it).
   const preparing = $derived(new Set(store.jobs.filter((j) => j.type === "prep" && (j.state === "queued" || j.state === "running")).map((j) => j.meta?.source_id)));
+  const findingScenes = $derived(new Set(
+    store.jobs
+      .filter((j) => j.type === "prep" && (j.state === "queued" || j.state === "running") && (j.meta?.kinds ?? []).includes("scenes"))
+      .map((j) => j.meta?.source_id),
+  ));
   const unprepared = $derived(videos.filter((v) => v.exists && !(v.prep?.proxy && v.prep?.thumbs) && !preparing.has(v.id)));
+  const unscannedScenes = $derived(videos.filter((v) => v.exists && !v.scenes?.ready && !findingScenes.has(v.id)));
+  const anyScenesReady = $derived(videos.some((v) => v.scenes?.ready));
 
   // ---------------------------------------------------------------- zoom
   // Each strip has its own zoom (1 = the whole video fits) and shows its own stretch, panned
@@ -210,8 +233,28 @@
   {#if !single}
   <div class="row head">
     <h3>Videos</h3>
-    <span class="faint small">click a strip to look · drag to choose a clip · click a purple bar to re-select a revamped stretch · click a green bar for cleaned sound</span>
+    <span class="faint small">drag to select (snaps to yellow scene cuts) · ⇧-click selects a whole scene · click purple/teal for revamped HD · green for cleaned sound</span>
     <span class="spacer"></span>
+    {#if anyScenesReady}
+      <label class="row small scenes-ctl" title="Show or hide yellow vertical lines marking detected scene changes">
+        <input type="checkbox" checked={showScenes} onchange={(e) => onsceneshow?.((e.target as HTMLInputElement).checked)} />
+        <span class="scene-dot"></span>Scenes
+      </label>
+      {#if showScenes}
+        <select class="small sens-sel" value={sceneSens} aria-label="Scene detection sensitivity"
+                title="Filter detected scene cuts instantly (no re-scanning)"
+                onchange={(e) => onscenesens?.((e.target as HTMLSelectElement).value as SceneSensitivity)}>
+          <option value="fewer">Fewer cuts</option>
+          <option value="normal">Normal cuts</option>
+          <option value="more">More cuts</option>
+        </select>
+      {/if}
+    {/if}
+    {#if unscannedScenes.length}
+      <button class="small" onclick={() => findScenesFor(unscannedScenes)}
+              title="Fast scan (~5–10 s per 30 min) to mark visual scene changes with yellow lines on the strip">
+        Find scenes{unscannedScenes.length > 1 ? ` (${unscannedScenes.length})` : ""}</button>
+    {/if}
     <label class="row small zoom" title="Zoom every strip; a strip's own − / + zooms just that one; a sideways scroll (or ⇧-scroll) on a strip pans it">
       Zoom
       <input type="range" min="0" max={Math.log(MAX_ZOOM)} step="0.01" value={Math.log(zoom)}
@@ -229,6 +272,7 @@
   {/if}
   {#each videos as v (v.id)}
     {@const view = viewOf(v)}
+    {@const visibleCuts = showScenes ? filterCuts(scenesBySource[v.id], sceneSens) : []}
     <div class="video" class:on={v.id === current} class:over={over === v.id && dragging !== v.id}
          ondragover={(e) => { if (dragging) { e.preventDefault(); over = v.id; } }}
          ondragleave={() => (over = over === v.id ? null : over)}
@@ -246,6 +290,13 @@
           {/if}
           {#if !used.has(v.id)}
             <button class="link small" onclick={() => onremove(v.id)} title="Take this video off the list (it has no clips)">remove</button>
+          {/if}
+          {#if findingScenes.has(v.id)}
+            <span class="faint small">finding scenes…</span>
+          {:else if v.scenes?.ready}
+            <span class="faint small" title="Yellow lines mark detected scene changes; change sensitivity in the header">{visibleCuts.length} cuts</span>
+          {:else if v.exists}
+            <button class="link small" onclick={() => findScenesFor([v])} title="Find visual scene changes and show yellow lines on this strip">find scenes</button>
           {/if}
         </span>
         {/if}
@@ -273,6 +324,7 @@
                   current={v.id === current && hearing ? outputKey(hearing) : null}
                   currentRevamp={v.id === current ? selectedRevamp : null}
                   tunedLane pending={pendingFor(v.id)} pendingRevamps={pendingRevampsFor(v.id)}
+                  scenes={visibleCuts}
                   onpiece={(p, t) => onpiece(v.id, p, t)}
                   onrevamp={(r, t) => onrevamp?.(v.id, r, t)}
                   onrevampcompare={(r) => onrevampcompare?.(v.id, r)}
@@ -307,6 +359,9 @@
   .bar { flex: 1; min-width: 0; }
   .zoom { gap: 6px; }
   .zoom input { width: 120px; }
+  .scenes-ctl { gap: 4px; cursor: pointer; white-space: nowrap; }
+  .scene-dot { display: inline-block; width: 3px; height: 11px; border-radius: 1px; background: #f5c842; }
+  .sens-sel { padding: 1px 5px; font-size: 11px; }
   .pan { position: relative; height: 10px; margin-bottom: 2px; background: var(--bg-sunken); border-radius: 5px; cursor: pointer; touch-action: none; }
   .thumb { position: absolute; top: 0; bottom: 0; background: var(--text-dim); border-radius: 5px; cursor: grab; }
   .pan:hover .thumb { background: var(--accent); }

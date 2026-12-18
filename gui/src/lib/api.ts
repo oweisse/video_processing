@@ -243,8 +243,9 @@ export interface VideoRevamp {
   white_balance: boolean;
   crop_pillarbox?: boolean;
   block_sec?: number;
-  status?: "complete" | "partial";
+  status?: "complete" | "partial" | "in_progress";
   resumable?: boolean;
+  preview_rev?: number;
   anchored_faces?: boolean;
   base_revamp_id?: string | null;
   stills_dir?: string | null;
@@ -300,6 +301,20 @@ export interface RevampEstimate {
   presets: Record<"hq" | "fast", RevampPresetInfo>;
 }
 
+export interface SceneCut {
+  t: number;
+  score: number;
+}
+
+export interface SourceScenes {
+  ready: boolean;
+  version?: number;
+  sample_fps?: number;
+  duration_sec?: number;
+  frames_scanned?: number;
+  cuts: SceneCut[];
+}
+
 export interface Source {
   id: string;
   path: string;
@@ -311,6 +326,7 @@ export interface Source {
   source_kind: SourceKind | null;
   probe: Probe | null;
   prep?: { proxy: boolean; thumbs: boolean; peaks: boolean };
+  scenes?: { ready: boolean; count: number } | null;
   subtitles?: {
     rev: number; coverage: [number, number][]; cues: number; edited: number; flagged: number;
     langs: Record<"en" | "he", { done: number; of: number; stale: number }>;
@@ -392,6 +408,17 @@ export interface Library {
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "lost";
 
+export interface JobCheckpoint {
+  revamp_id: string;
+  source_id: string;
+  completed_blocks: number;
+  total_blocks: number;
+  completed_sec: number;
+  total_sec: number;
+  restored_path: string;
+  preview_rev: number;
+}
+
 export interface Job {
   id: string;
   type: string;
@@ -406,6 +433,7 @@ export interface Job {
   returncode: number | null;
   step: { index: number; total: number; title: string } | null;
   progress: { prefix: string; processed_sec: number; total_sec: number | null; speed: string | null; eta_sec: number | null } | null;
+  checkpoint?: JobCheckpoint | null;
   candidates: { window: string; done: number; total: number } | null;
   windows_done: string[];
   messages: { level: string; text: string }[];
@@ -521,6 +549,7 @@ export const api = {
   exportEstimate: (name: string) =>
     call<{ estimate: SizeEstimate | null; stale: boolean }>("GET", `/api/projects/${encodeURIComponent(name)}/estimate`),
   thumbs: (source: string) => call<{ interval: number; count: number }>("GET", `/media/thumbs?${q({ source })}`),
+  sourceScenes: (id: string) => call<SourceScenes>("GET", `/api/sources/${encodeURIComponent(id)}/scenes`),
   jobs: () => call<Job[]>("GET", "/api/jobs"),
   job: (id: string) => call<Job>("GET", `/api/jobs/${id}`),
   jobLog: (id: string) => call<string>("GET", `/api/jobs/${id}/log`),
@@ -544,6 +573,7 @@ export const api = {
     ),
   faceAnalysis: (analysis_id: string) =>
     call<FaceAnalysisReview>("GET", `/api/faces/analysis/${encodeURIComponent(analysis_id)}`),
+  revamp: (id: string) => call<VideoRevamp>("GET", `/api/video-revamp/${encodeURIComponent(id)}`),
   deleteRevamp: (id: string) => call<{ ok: boolean; trash: string }>("DELETE", `/api/video-revamp/${encodeURIComponent(id)}`),
 };
 

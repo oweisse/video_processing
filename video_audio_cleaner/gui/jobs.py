@@ -44,9 +44,10 @@ def jobs_dir(output_dir):
 
 
 class JobQueue:
-    def __init__(self, on_finished=None):
+    def __init__(self, on_finished=None, on_checkpoint=None):
         self.jobs = {}
         self.on_finished = on_finished
+        self.on_checkpoint = on_checkpoint
         self._subscribers = set()
         self._lanes = {"ml": asyncio.Queue(), "light": asyncio.Queue()}
         self._procs = {}
@@ -305,6 +306,18 @@ class JobQueue:
                                  "total": ev.get("total")}
         elif kind == "window":
             job["windows_done"] = job["windows_done"] + [ev.get("window")]
+        elif kind == "checkpoint":
+            job["checkpoint"] = {
+                k: ev.get(k) for k in (
+                    "revamp_id", "source_id", "completed_blocks", "total_blocks",
+                    "completed_sec", "total_sec", "restored_path", "preview_rev",
+                )
+            }
+            if self.on_checkpoint:
+                try:
+                    self.on_checkpoint(job)
+                except Exception:   # noqa: BLE001
+                    pass
         elif kind == "result":
             job["result"] = {k: ev.get(k) for k in ("output", "sidecar", "replaced", "results")}
         elif kind == "error":

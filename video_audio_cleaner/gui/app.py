@@ -128,7 +128,7 @@ def create_app(output_dir=None, dialogs=None):
         if state["library"] is not None and job["output_dir"] == str(state["library"].output_dir):
             state["library"].rescan()
 
-    queue = JobQueue(on_finished=on_finished)
+    queue = JobQueue(on_finished=on_finished, on_checkpoint=on_finished)
     queue.cheap_stoppers.append(media.stop_all)
 
     @asynccontextmanager
@@ -185,6 +185,16 @@ def create_app(output_dir=None, dialogs=None):
     def open_library(body: dict = Body(...)):
         open_project(body.get("output_dir") or "")
         return get_library()
+
+    @app.get("/api/sources/{source_id}/scenes")
+    def get_source_scenes(source_id: str):
+        _source(source_id)
+        from ..scenes import read_scenes_file
+        path = prep.targets(library_mod.prep_cache(lib().output_dir), source_id)["scenes"]
+        data = read_scenes_file(path)
+        if data is None:
+            return {"ready": False, "cuts": []}
+        return {"ready": True, **data}
 
     @app.get("/api/sources/{source_id}/probe")
     async def probe_source(source_id: str):
@@ -613,6 +623,19 @@ def create_app(output_dir=None, dialogs=None):
             raise HTTPException(404, "Face analysis not found")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    @app.get("/api/video-revamp/{revamp_id}")
+    def get_revamp(revamp_id: str):
+        safe = Path(revamp_id).name
+        if safe != revamp_id:
+            raise HTTPException(400, "Invalid revamp id")
+        manifest_path = lib().output_dir / "_video_revamp" / safe / "manifest.json"
+        if manifest_path.is_file():
+            lib().rescan()
+        item = lib().revamp(safe)
+        if item is None:
+            raise HTTPException(404, "Unknown revamped video")
+        return item
+
     @app.delete("/api/video-revamp/{revamp_id}")
     def delete_revamp(revamp_id: str):
         item = lib().revamp(revamp_id)
@@ -739,7 +762,9 @@ def create_app(output_dir=None, dialogs=None):
                     raise ValueError("Nothing to prepare")
                 argv = commands.prep_argv(source["path"], library_mod.prep_cache(out_dir),
                                           source["id"], kinds)
-                title = f"Prepare {source['name']} for editing"
+                title = (f"Find scene changes in {source['name']}"
+                         if kinds == ["scenes"]
+                         else f"Prepare {source['name']} for editing")
                 meta = {"source_id": source["id"], "kinds": kinds, "memory_gb": memory.LIGHT_JOB_GB}
             elif kind == "subtitles":
                 source = _source(body.get("source_id") or "")

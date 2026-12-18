@@ -191,7 +191,7 @@ def scan(output_dir, extra_sources=()):
         run_dir = manifest_path.parent
         status = rec.get("status") or "complete"
         resumable = (
-            status == "partial"
+            status in ("partial", "in_progress")
             and bool(rec.get("resumable", True))
             and (run_dir / "checkpoint.json").is_file()
             and (run_dir / "s1" / "clean_1x.mov").is_file()
@@ -200,6 +200,7 @@ def scan(output_dir, extra_sources=()):
             **rec,
             "status": status,
             "resumable": resumable,
+            "preview_rev": int(rec.get("preview_rev") or rec.get("completed_blocks") or 0),
             "anchored_faces": bool(rec.get("anchored_faces", False)),
             "base_revamp_id": rec.get("base_revamp_id"),
             "stills_dir": rec.get("stills_dir"),
@@ -224,6 +225,7 @@ def scan(output_dir, extra_sources=()):
         s["source_kind"] = kinds[-1] if kinds else None
         s["probe"] = cached_probe(output_dir, s)
         s["prep"] = prep_state(output_dir, s["id"])
+        s["scenes"] = scenes_state(output_dir, s["id"])
         s["subtitles"] = subtitles_state(output_dir, s["id"])
     ordered = sorted(sources.values(), key=lambda s: s["name"].lower())
     from . import projects
@@ -255,6 +257,16 @@ def prep_state(output_dir, source_id):
     t = targets(prep_cache(output_dir), source_id)
     return {"proxy": t["proxy"].is_file(), "thumbs": (t["thumbs"] / "interval.txt").is_file(),
             "peaks": t["peaks"].is_file()}
+
+
+def scenes_state(output_dir, source_id):
+    """Summary of cached scene-change detection for a source, or None if not scanned yet."""
+    from ..prep import targets
+    from ..scenes import read_scenes_file
+    data = read_scenes_file(targets(prep_cache(output_dir), source_id)["scenes"])
+    if data is None:
+        return None
+    return {"ready": True, "count": len(data.get("cuts") or [])}
 
 
 def _probe_cache(output_dir, source_id):

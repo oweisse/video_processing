@@ -3,7 +3,8 @@
   // them on the timeline, lay music under them, export one MP4.
   import { onDestroy, untrack } from "svelte";
   import { ltr } from "../lib/bidi";
-  import { api, ApiError, media, type Output, type Source, type VideoRevamp } from "../lib/api";
+  import { api, ApiError, media, type Output, type SceneCut, type Source, type VideoRevamp } from "../lib/api";
+  import { adjacentSceneCut, filterCuts, sceneBoundsAt, type SceneSensitivity } from "../lib/scenes";
   import ExportDialog from "../edit/ExportDialog.svelte";
   import RevampVideoDialog from "../edit/RevampVideoDialog.svelte";
   import RevampCompareDialog from "../edit/RevampCompareDialog.svelte";
@@ -36,7 +37,7 @@
   import { Program } from "../lib/program";
   import { href } from "../lib/router.svelte";
   import { loadPref, savePref } from "../lib/prefs";
-  import { findOutput, loadLibrary, nativePick, onProjectChange, reportError, store, toast, queued } from "../lib/state.svelte";
+  import { findOutput, findScenesFor, livePreview, loadLibrary, nativePick, onProjectChange, openLiveRevampPreview, reportError, store, toast, queued } from "../lib/state.svelte";
   import { formatClock, formatDuration } from "../lib/time";
   import FolderBrowser from "../components/FolderBrowser.svelte";
   import Timeline, { type Selection, type ThumbInfo } from "../components/Timeline.svelte";
@@ -528,6 +529,23 @@
   // Source viewer after a click on a video's strip.
   let active = $state<"source" | "program">("program");
   let markOut = $state<number | null>(null);
+  let loopSelection = $state(false);
+  const selBounds = $derived(
+    markIn !== null && markOut !== null && markOut > markIn + 0.1
+      ? { start: markIn, end: markOut }
+      : null,
+  );
+  function onSelWheel(ev: WheelEvent) {
+    if (!selBounds || !srcVideo) return;
+    ev.preventDefault();
+    const span = selBounds.end - selBounds.start;
+    const delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
+    const step = (delta / 400) * Math.min(span, 30);
+    const cur = Math.max(selBounds.start, Math.min(selBounds.end, srcVideo.currentTime));
+    const next = Math.max(selBounds.start, Math.min(selBounds.end, cur + step));
+    srcVideo.currentTime = next;
+    srcTime = next;
+  }
   /** Show another video in the Source viewer (its marks belong to the old one). */
   function selectSource(id: string) {
     if (id === srcId) return;
@@ -547,6 +565,46 @@
   let cleaningClip = $state<string | null>(null); // the timeline clip the open clean form is for
   let cleaningBatch = $state<BatchRow[] | null>(null);
   let candidatesFor = $state<{ plan: string; win: string; clip?: string; jobs?: string[] } | null>(null);
+  // Scene-change markers (cached per source under _gui/cache/scenes/<id>.json; filtered client-side by sensitivity).
+  let showScenes = $state<boolean>(loadPref("edit.showScenes", true));
+  $effect(() => savePref("edit.showScenes", showScenes));
+  let sceneSens = $state<SceneSensitivity>(loadPref("edit.sceneSensitivity", "normal"));
+  $effect(() => savePref("edit.sceneSensitivity", sceneSens));
+  let scenesBySource = $state<Record<string, SceneCut[]>>({});
+  const scenesLoadedKey: Record<string, number> = {};
+  $effect(() => {
+    for (const v of videos) {
+      if (!v.scenes?.ready) continue;
+      if (scenesLoadedKey[v.id] === v.scenes.count && scenesBySource[v.id]) continue;
+      scenesLoadedKey[v.id] = v.scenes.count;
+      void api.sourceScenes(v.id).then((res) => {
+        if (res.ready) scenesBySource[v.id] = res.cuts;
+      }).catch(() => {});
+    }
+  });
+  const srcCuts = $derived(src && showScenes ? filterCuts(scenesBySource[src.id], sceneSens) : []);
+  const srcFindingScenes = $derived(
+    !!src && store.jobs.some(
+      (j) => j.type === "prep" && (j.state === "running" || j.state === "queued")
+        && j.meta?.source_id === src.id && (j.meta?.kinds ?? []).includes("scenes"),
+    ),
+  );
+  function jumpScene(dir: -1 | 1) {
+    if (!src || !srcCuts.length) return;
+    const dur = src.probe?.duration_sec ?? 0;
+    const next = adjacentSceneCut(srcTime, srcCuts, dir, dur);
+    seekSource(src.id, next);
+  }
+  function selectCurrentScene() {
+    if (!src || !srcCuts.length) return;
+    const dur = src.probe?.duration_sec ?? 0;
+    const bounds = sceneBoundsAt(srcTime, srcCuts, dur);
+    if (bounds.end - bounds.start < 0.2) return;
+    markIn = bounds.start;
+    markOut = bounds.end;
+    seekSource(src.id, bounds.start);
+  }
+
   // Video revamp (FlashVSR v1.1), photo-anchored faces, and side-by-side compare dialogs.
   let revamping = $state<{ source: Source; start: number; end: number; clipIndex: number | null } | null>(null);
   let anchoringRevamp = $state<VideoRevamp | null>(null);
@@ -559,7 +617,7 @@
   } | null>(null);
   // Both players stop while one of these is open (it has its own player).
   $effect(() => {
-    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp) {
+    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || livePreview.current) {
       program?.pause();
       srcVideo?.pause();
     }
@@ -567,7 +625,7 @@
   function overlappingRevamps(s: Source | null, a: number, b: number): VideoRevamp[] {
     if (!s?.revamps?.length) return [];
     return s.revamps
-      .filter((r) => r.exists && Math.min(r.end_sec, b) - Math.max(r.start_sec, a) > 0.2)
+      .filter((r) => r.exists && r.status !== "in_progress" && Math.min(r.end_sec, b) - Math.max(r.start_sec, a) > 0.2)
       .sort((x, y) => (y.created ?? "").localeCompare(x.created ?? ""));
   }
   function openRevampCompare(s: Source, primary: VideoRevamp, clipId: string | null, range?: { a: number; b: number }) {
@@ -644,16 +702,26 @@
       return start <= inSec + 0.5 && start + dur >= outSec - 0.5;
     }) ?? null;
   }
-  function revampProgressText(j: { type?: string; state: string; step?: { title?: string } | null; progress?: { processed_sec: number; total_sec: number | null; eta_sec: number | null } | null; meta?: Record<string, any> }) {
+  function revampProgressText(j: {
+    type?: string;
+    state: string;
+    step?: { title?: string } | null;
+    progress?: { processed_sec: number; total_sec: number | null; eta_sec: number | null } | null;
+    checkpoint?: { completed_blocks: number; total_blocks: number; completed_sec: number; total_sec: number } | null;
+    meta?: Record<string, any>;
+  }) {
     const isAnchor = j.type === "anchor_faces";
     if (j.state === "queued") return `${isAnchor ? "waiting to anchor faces" : "waiting to revamp"}${j.meta?.est_label ? ` (${j.meta.est_label})` : ""}…`;
     const p = j.progress;
+    const cpTxt = !isAnchor && j.checkpoint?.completed_blocks
+      ? ` · block ${j.checkpoint.completed_blocks}/${j.checkpoint.total_blocks}`
+      : "";
     if (p?.total_sec && p.total_sec > 0) {
       const pct = Math.min(99, Math.round((100 * p.processed_sec) / p.total_sec));
       const eta = p.eta_sec != null && p.eta_sec > 1 ? ` · ETA ${formatDuration(p.eta_sec)}` : "";
-      return `${isAnchor ? "anchoring faces" : "revamping"} ${pct}%${eta}`;
+      return `${isAnchor ? "anchoring faces" : "revamping"} ${pct}%${cpTxt}${eta}`;
     }
-    return `${j.step?.title ?? (isAnchor ? "anchoring faces" : "revamping video")}…`;
+    return `${j.step?.title ?? (isAnchor ? "anchoring faces" : "revamping video")}${cpTxt}…`;
   }
   // Notify when a revamp_video or anchor_faces job finishes so the user can compare and choose.
   const revampDoneKey = $derived(
@@ -765,7 +833,7 @@
     });
     for (const id of ids) {
       const s = sourceById(id);
-      if (s && !s.prep?.proxy) void api.submit({ type: "prep", source_id: id }).catch(() => {});
+      if (s && !s.prep?.proxy) void api.submit({ type: "prep", source_id: id, kinds: ["proxy", "thumbs", "peaks", "scenes"] }).catch(() => {});
     }
     if (ids[0]) selectSource(ids[0]);
   }
@@ -819,8 +887,8 @@
   );
   async function prepare(s: Source) {
     try {
-      await api.submit({ type: "prep", source_id: s.id });
-      toast(`Preparing ${s.name}: proxy, thumbnails and waveform`);
+      await api.submit({ type: "prep", source_id: s.id, kinds: ["proxy", "thumbs", "peaks", "scenes"] });
+      toast(`Preparing ${s.name}: proxy, thumbnails, waveform and scene changes`);
     } catch (e) {
       reportError(e);
     }
@@ -830,6 +898,10 @@
     if (!srcVideo) return;
     if (srcVideo.paused) {
       program?.pause();
+      if (loopSelection && selBounds && (srcVideo.currentTime < selBounds.start - 0.1 || srcVideo.currentTime >= selBounds.end - 0.1)) {
+        srcVideo.currentTime = selBounds.start;
+        srcTime = selBounds.start;
+      }
       void srcVideo.play();
     } else srcVideo.pause();
   }
@@ -1130,7 +1202,7 @@
     markOut = null;
   }
   function keydown(ev: KeyboardEvent) {
-    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp) return;
+    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || livePreview.current) return;
     const key = ev.key.toLowerCase();
     const mod = ev.metaKey || ev.ctrlKey;
     let handled = true;
@@ -1165,6 +1237,8 @@
     else if (key === "end") program.seek(total);
     else if (key === "i") markIn = srcTime;
     else if (key === "o") markOut = srcTime;
+    else if (key === "[" && srcCuts.length) jumpScene(-1);
+    else if (key === "]" && srcCuts.length) jumpScene(1);
     else if (key === ",") addClip(false);
     else if (key === "=" || key === "+") setPps(pps * 2);
     else if (key === "-") setPps(pps / 2);
@@ -1342,6 +1416,14 @@
           {@const rjob = revampJobFor(src.id, markRange.a, markRange.b)}
           {#if rjob}
             <span class="chip running" title={rjob.title}>{revampProgressText(rjob)}</span>
+            {#if rjob.type === "revamp_video" && rjob.checkpoint?.completed_blocks}
+              {@const cp = rjob.checkpoint}
+              <button class="small primary"
+                      title="Watch the {Math.round(cp.completed_sec)} s completed so far side-by-side against the original while revamping continues"
+                      onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, rjob.id)}>
+                Preview so far ({Math.round(cp.completed_sec)}/{Math.round(cp.total_sec)} s)…
+              </button>
+            {/if}
           {:else}
             <button class="small" onclick={revampStretch} disabled={!src.exists}
                     title="Enhance video sharpness & stabilize camera shake using FlashVSR v1.1 (shows time estimate before starting)">
@@ -1366,7 +1448,15 @@
           <div class="stage"><div class="screen" style:--ar={pictureOf(src.id)}>
             <!-- svelte-ignore a11y_media_has_caption -->
             <video bind:this={srcVideo} src="/media/proxy?source={src.id}" preload="auto" onloadedmetadata={sourceLoaded}
-                   ontimeupdate={() => (srcTime = srcVideo?.currentTime ?? 0)}
+                   ontimeupdate={() => {
+                     const t = srcVideo?.currentTime ?? 0;
+                     if (loopSelection && selBounds && srcPlaying && t >= selBounds.end - 0.05) {
+                       if (srcVideo) srcVideo.currentTime = selBounds.start;
+                       srcTime = selBounds.start;
+                     } else {
+                       srcTime = t;
+                     }
+                   }}
                    onplay={() => (srcPlaying = true)} onpause={() => (srcPlaying = false)}></video>
             {#if hearing}<audio bind:this={srcAudio} src={media.outputAudio(hearing)} preload="auto"></audio>{/if}
           </div></div>
@@ -1378,15 +1468,50 @@
                 <div class="covered" title="cleaned sound: {o.file}"
                      style="left:{(o.window!.actual_start_sec / (src.probe?.duration_sec || 1)) * 100}%;width:{((o.window!.actual_duration_sec ?? 0) / (src.probe?.duration_sec || 1)) * 100}%"></div>
               {/each}
-              {#each (src.revamps ?? []).filter((r) => r.exists) as r (r.id)}
+              {#each (src.revamps ?? []).filter((r) => r.exists && r.status !== "in_progress") as r (r.id)}
                 <div class="revamped" title="revamped HD: {revampLabel(r)}"
                      style="left:{(r.start_sec / (src.probe?.duration_sec || 1)) * 100}%;width:{(r.duration_sec / (src.probe?.duration_sec || 1)) * 100}%"></div>
+              {/each}
+              {#each srcCuts as c (c.t)}
+                <div class="scene-tick" style="left:{(c.t / (src.probe?.duration_sec || 1)) * 100}%"></div>
               {/each}
               {#if markIn !== null}
                 <div class="mark" style="left:{(markIn / (src.probe?.duration_sec || 1)) * 100}%;width:{(((markOut ?? markIn) - markIn) / (src.probe?.duration_sec || 1)) * 100}%"></div>
               {/if}
             </div>
           </div>
+          {#if selBounds}
+            {@const s0 = selBounds.start}
+            {@const s1 = selBounds.end}
+            {@const span = s1 - s0}
+            {@const clamped = Math.max(s0, Math.min(s1, srcTime))}
+            <div class="sel-scrub row" onwheel={onSelWheel}
+                 title="Fine-scrub or scroll back & forth strictly within the selected stretch ({formatClock(s0)}–{formatClock(s1)})">
+              <button type="button" class="link mono tiny" onclick={() => seekSource(src.id, s0)} title="Jump to selection In">{formatClock(s0)}</button>
+              <div class="sel-track grow">
+                <input type="range" min={s0} max={s1} step="0.04" value={clamped}
+                       aria-label="Scrub within selection"
+                       oninput={(e) => {
+                         const t = Number((e.target as HTMLInputElement).value);
+                         if (srcVideo) srcVideo.currentTime = t;
+                         srcTime = t;
+                       }} />
+                {#if srcCuts.some((c) => c.t > s0 + 0.05 && c.t < s1 - 0.05)}
+                  <div class="sel-marks">
+                    {#each srcCuts.filter((c) => c.t > s0 + 0.05 && c.t < s1 - 0.05) as c (c.t)}
+                      <div class="scene-tick" style="left:{((c.t - s0) / span) * 100}%"></div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              <button type="button" class="link mono tiny" onclick={() => seekSource(src.id, s1)} title="Jump to selection Out">{formatClock(s1)}</button>
+              <span class="faint mono tiny">({formatDuration(span)})</span>
+              <label class="row tiny loop-ctl" title="Keep playback looping inside the selected stretch">
+                <input type="checkbox" bind:checked={loopSelection} />
+                Loop
+              </label>
+            </div>
+          {/if}
           <div class="row wrap">
             <button class="small" onclick={srcToggle}>{srcPlaying ? "❚❚" : "▶"}</button>
             {#if hearing}
@@ -1395,6 +1520,24 @@
                 <button class="link small" onclick={() => (hearing = null)} title="Hear the original sound">original</button></span>
             {/if}
             <span class="mono small">{formatClock(srcTime)}</span>
+            {#if src.scenes?.ready}
+              <button type="button" class="small scenes-toggle" class:on={showScenes} aria-pressed={showScenes}
+                      onclick={() => (showScenes = !showScenes)}
+                      title={showScenes ? "Hide yellow scene-change lines (also disables cut snapping)" : "Show yellow scene-change lines"}>
+                <span class="scene-dot"></span>{showScenes ? "Scenes: On" : "Scenes: Off"}
+              </button>
+              {#if srcCuts.length}
+                <button class="small" onclick={() => jumpScene(-1)} title="Jump to previous scene change ([)">⏮ Scene</button>
+                <button class="small" onclick={() => jumpScene(1)} title="Jump to next scene change (])">Scene ⏭</button>
+                <button class="small" onclick={selectCurrentScene} title="Select the whole scene around the playhead (sets In and Out to the surrounding yellow lines; or ⇧-click the strip)">Select scene</button>
+              {/if}
+            {:else if src.exists}
+              {#if srcFindingScenes}
+                <span class="faint small">finding scenes…</span>
+              {:else}
+                <button class="small" onclick={() => findScenesFor([src])} title="Fast scan (~5–10 s per 30 min) to mark scene changes with yellow lines">Find scenes</button>
+              {/if}
+            {/if}
             <button class="small" onclick={() => (markIn = srcTime)} title="I">In {markIn !== null ? formatClock(markIn) : ""}</button>
             <button class="small" onclick={() => (markOut = srcTime)} title="O">Out {markOut !== null ? formatClock(markOut) : ""}</button>
             {#if markIn !== null || markOut !== null}
@@ -1406,6 +1549,8 @@
           {#if srcFull}
             <VideoStrips single videos={[src]} current={srcId} time={srcTime}
                          marks={markIn !== null ? { start: markIn, end: markOut ?? markIn } : null} used={usedVideos}
+                         {scenesBySource} {showScenes} {sceneSens}
+                         onsceneshow={(v) => (showScenes = v)} onscenesens={(s) => (sceneSens = s)}
                          onseek={(id, t) => seekSource(id, t)}
                          onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
                          {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
@@ -1413,7 +1558,7 @@
                          onadd={() => {}} onremove={() => {}} onreorder={() => {}}
                          onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
           {:else}
-            <div class="faint tiny">Green = cleaned sound · Purple = revamped HD · Teal = HD + anchored faces (click a bar to select, right-click to anchor faces or compare).</div>
+            <div class="faint tiny">Yellow = scene change (<kbd>[</kbd>/<kbd>]</kbd> jump, ⇧-click selects scene) · Green = cleaned sound · Purple = revamped HD · Teal = HD + anchored faces.</div>
           {/if}
         {:else if src}
           <div class="prep col">
@@ -1658,6 +1803,14 @@
           {/if}
           {#if rjob}
             <span class="chip running" title={rjob.title}>{revampProgressText(rjob)}</span>
+            {#if rjob.type === "revamp_video" && rjob.checkpoint?.completed_blocks}
+              {@const cp = rjob.checkpoint}
+              <button class="small primary"
+                      title="Watch the {Math.round(cp.completed_sec)} s completed so far side-by-side against the original"
+                      onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, rjob.id)}>
+                Preview so far ({Math.round(cp.completed_sec)}/{Math.round(cp.total_sec)} s)…
+              </button>
+            {/if}
           {/if}
           <button class="small" onclick={() => revampClip(c)} disabled={!sourceById(c.source)?.exists || !!rjob}
                   title="Enhance this clip's video quality and stabilize camera shake with FlashVSR v1.1">
@@ -1742,6 +1895,8 @@
     <!-- the videos to pick clips from, under the timeline they feed -->
     <VideoStrips {videos} current={srcId} time={srcTime}
                  marks={markIn !== null ? { start: markIn, end: markOut ?? markIn } : null} used={usedVideos}
+                 {scenesBySource} {showScenes} {sceneSens}
+                 onsceneshow={(v) => (showScenes = v)} onscenesens={(s) => (sceneSens = s)}
                  onseek={(id, t) => seekSource(id, t)}
                  onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
                  {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
@@ -1810,7 +1965,7 @@
     onclose={() => (revamping = null)}
     onqueued={(job) => {
       revamping = null;
-      toast(`Video revamp started (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs; when done, compare side-by-side and choose Revamped HD or Original.`);
+      toast(`Video revamp started (${job.meta?.est_label ?? "queued"}). A live preview snippet will appear as soon as the first checkpoint block finishes.`);
     }}
   />
 {/if}
@@ -1960,9 +2115,26 @@
   .overlay { position: absolute; inset: 0; display: grid; place-items: center; }
   .scrub { position: relative; }
   .scrub input { width: 100%; }
+  .sel-scrub {
+    gap: 6px; align-items: center; padding: 3px 7px;
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-sunken));
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+    border-radius: var(--radius);
+  }
+  .sel-track { position: relative; display: flex; flex-direction: column; }
+  .sel-track input { width: 100%; margin: 0; accent-color: var(--accent); }
+  .sel-marks { position: relative; height: 4px; margin-top: 1px; }
+  .sel-marks .scene-tick { top: 0; height: 4px; }
+  .loop-ctl { gap: 3px; cursor: pointer; white-space: nowrap; color: var(--text-dim); }
+  .scenes-toggle { display: inline-flex; align-items: center; gap: 5px; }
+  .scenes-toggle.on { border-color: color-mix(in srgb, #f5c842 65%, var(--border)); }
+  .scenes-toggle:not(.on) { color: var(--text-faint); }
+  .scenes-toggle .scene-dot { display: inline-block; width: 3px; height: 11px; border-radius: 1px; background: #f5c842; }
+  .scenes-toggle:not(.on) .scene-dot { opacity: 0.3; }
   .cover { position: relative; height: 5px; background: var(--bg-sunken); border-radius: 2px; }
   .covered { position: absolute; top: 0; height: 100%; background: var(--b-color); opacity: 0.8; }
   .revamped { position: absolute; top: 0; height: 100%; background: #9b72f2; opacity: 0.85; }
+  .scene-tick { position: absolute; top: -1px; height: 7px; width: 1.5px; margin-left: -0.75px; background: #f5c842; pointer-events: none; z-index: 1; }
   .mark { position: absolute; top: -2px; height: 9px; min-width: 2px; background: var(--accent); opacity: 0.7; }
   .prep { flex: 1; min-height: 0; justify-content: center; }
   .grow { flex: 1; min-width: 0; }

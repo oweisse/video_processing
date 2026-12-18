@@ -66,6 +66,8 @@ def _checkpoint_paths(run_dir: Path) -> list[Path]:
         run_dir / "plan.json",
         run_dir / "restored_video_only.mp4",
         run_dir / "orig_audio.m4a",
+        run_dir / "preview_video_only.mp4",
+        run_dir / "preview_audio.m4a",
     ]
 
 
@@ -109,7 +111,7 @@ def source_usage(output_dir, source, orphan_map=None):
     cache = library_mod.prep_cache(output_dir)
     t = prep.targets(cache, source["id"])
     sid = source["id"]
-    editing = (du(t["proxy"]) + du(t["thumbs"]) + du(t["peaks"])
+    editing = (du(t["proxy"]) + du(t["thumbs"]) + du(t["peaks"]) + du(t["scenes"])
                + _prefixed(output_dir / "_gui" / "cache" / "frames", f"{sid}_")
                + _prefixed(output_dir / "_gui" / "cache" / "posters", f"{sid}_"))
     tuning = sum(du(d) for d in {p["dir"] for p in source.get("plans") or []})
