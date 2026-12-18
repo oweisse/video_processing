@@ -168,6 +168,64 @@ export interface Plan {
   windows: PlanWindow[];
 }
 
+export interface FaceAttributionItem {
+  person_id: string;
+  display_name: string;
+  summary: string;
+  photo_count: number;
+  sample_photos?: string[];
+  accepted_frames?: number;
+  mean_likeness?: number;
+}
+
+export interface FaceAnalysisMerge {
+  person_id: string;
+  display_name: string;
+  num_photos: number;
+  mean_sim: number;
+  sample_thumbs: string[];
+}
+
+export interface FaceAnalysisPhoto {
+  filename: string;
+  thumb_path: string;
+  yaw: number;
+  sharpness: number;
+}
+
+export interface FaceAnalysisPerson {
+  person_id: string;
+  display_name: string;
+  summary: string;
+  enabled_default: boolean;
+  disabled_reason: string | null;
+  track_ids: number[];
+  track_thumbs: string[];
+  total_duration_sec: number;
+  face_frames: number;
+  mean_match_sim: number;
+  median_face_w: number;
+  suggested_merges: FaceAnalysisMerge[];
+  default_merge_ids: string[];
+  source_photos: FaceAnalysisPhoto[];
+  total_source_photos: number;
+}
+
+export interface FaceAnalysisReview {
+  analysis_id: string;
+  base_revamp_id: string;
+  base_video: string;
+  stills_dir: string;
+  gallery_dir: string;
+  tracks_total: number;
+  tracks_matched: number;
+  tracks_unmatched: number;
+  default_face_frames: number;
+  est_seconds: number;
+  s_per_face: number;
+  people: FaceAnalysisPerson[];
+}
+
 export interface VideoRevamp {
   id: string;
   source_id: string;
@@ -187,6 +245,10 @@ export interface VideoRevamp {
   block_sec?: number;
   status?: "complete" | "partial";
   resumable?: boolean;
+  anchored_faces?: boolean;
+  base_revamp_id?: string | null;
+  stills_dir?: string | null;
+  attribution?: FaceAttributionItem[];
   completed_blocks?: number;
   total_blocks?: number;
   completed_frames?: number;
@@ -224,6 +286,9 @@ export interface RevampEstimate {
   s_per_frame: number;
   est_seconds: number;
   est_label: string;
+  face_est_seconds?: number;
+  face_est_label?: string | null;
+  include_faces?: boolean;
   memory_gb: number;
   max_target_w: number;
   max_target_h: number;
@@ -465,8 +530,20 @@ export const api = {
   retry: (id: string) => call<Job>("POST", `/api/jobs/${id}/retry`),
   removeJob: (id: string) => call<{ removed: string }>("POST", `/api/jobs/${id}/remove`),
   clearJobs: () => call<{ removed: string[] }>("POST", "/api/jobs/clear"),
-  revampEstimate: (source_id: string, start_sec: number, duration_sec: number, preset: "hq" | "fast" = "hq", block_sec = 10) =>
-    call<RevampEstimate>("GET", `/api/video-revamp/estimate?${q({ source_id, start_sec, duration_sec, preset, block_sec })}`),
+  revampEstimate: (
+    source_id: string,
+    start_sec: number,
+    duration_sec: number,
+    preset: "hq" | "fast" = "hq",
+    block_sec = 10,
+    include_faces = false,
+  ) =>
+    call<RevampEstimate>(
+      "GET",
+      `/api/video-revamp/estimate?${q({ source_id, start_sec, duration_sec, preset, block_sec, include_faces: include_faces ? "true" : "false" })}`,
+    ),
+  faceAnalysis: (analysis_id: string) =>
+    call<FaceAnalysisReview>("GET", `/api/faces/analysis/${encodeURIComponent(analysis_id)}`),
   deleteRevamp: (id: string) => call<{ ok: boolean; trash: string }>("DELETE", `/api/video-revamp/${encodeURIComponent(id)}`),
 };
 

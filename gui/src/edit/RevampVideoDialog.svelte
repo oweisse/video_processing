@@ -4,7 +4,9 @@
   import { api, type Job, type RevampEstimate, type Source } from "../lib/api";
   import { ltr } from "../lib/bidi";
   import { loadPref, savePref } from "../lib/prefs";
+  import { store } from "../lib/state.svelte";
   import { formatClock, formatDuration } from "../lib/time";
+  import FolderBrowser from "../components/FolderBrowser.svelte";
   import Icon from "../components/Icon.svelte";
 
   let {
@@ -45,9 +47,29 @@
   $effect(() => {
     if (Number.isFinite(blockSec) && blockSec >= 5 && blockSec <= 60) savePref("revamp.blockSec", Math.round(blockSec));
   });
+  let anchorFaces = $state(false);
+  let stillsDir = $state<string>(loadPref("revamp.stillsDir", ""));
+  $effect(() => {
+    if (stillsDir.trim()) savePref("revamp.stillsDir", stillsDir.trim());
+  });
+  let browsingStills = $state(false);
   let tag = $state("");
 
+  async function pickStillsFolder() {
+    if (store.native) {
+      try {
+        const res = await api.pick("dir", stillsDir || "~");
+        if (res.path) stillsDir = res.path;
+        return;
+      } catch {
+        // Fall through to in-page folder browser
+      }
+    }
+    browsingStills = true;
+  }
+
   const effBlockSec = $derived(Math.max(5, Math.min(60, Number.isFinite(blockSec) ? Math.round(blockSec) : 10)));
+  const needsStills = $derived(anchorFaces && !stillsDir.trim());
   const hasOverlappingSample = $derived(
     (source.revamps ?? []).some((r) => r.exists && r.end_sec > effStart + 0.5 && r.start_sec < effEnd - 0.5),
   );
@@ -88,13 +110,14 @@
     }
   });
 
-  // Fetch live time estimate from the server whenever the range, preset, or block size changes.
+  // Fetch live time estimate from the server whenever the range, preset, block size, or face toggle changes.
   let estToken = 0;
   $effect(() => {
     const s = effStart;
     const d = durationSec;
     const p = preset;
     const b = effBlockSec;
+    const incFaces = anchorFaces;
     if (!validRange) {
       estimate = null;
       return;
@@ -102,7 +125,7 @@
     const token = ++estToken;
     estimating = true;
     const timer = setTimeout(() => {
-      api.revampEstimate(source.id, s, d, p, b)
+      api.revampEstimate(source.id, s, d, p, b, incFaces)
         .then((res) => { if (token === estToken) estimate = res; })
         .catch(() => { if (token === estToken) estimate = null; })
         .finally(() => { if (token === estToken) estimating = false; });
@@ -112,7 +135,7 @@
 
   async function startRevamp(ev: SubmitEvent) {
     ev.preventDefault();
-    if (!validRange || submitting || estimate?.disk_ok === false) return;
+    if (!validRange || submitting || estimate?.disk_ok === false || needsStills) return;
     submitting = true;
     error = null;
     try {
@@ -126,6 +149,8 @@
         white_balance: whiteBalance,
         crop_pillarbox: true,
         block_sec: effBlockSec,
+        stills_dir: anchorFaces ? stillsDir.trim() : null,
+        mouth_preserve: 0.42,
         tag: tag.trim() || null,
       });
       dialogEl?.close("queued");
@@ -230,6 +255,24 @@
           <span class="faint small">Removes green VHS tint with one clip-wide correction (zero color flicker)</span>
         </span>
       </label>
+      <label class="row toggle-row">
+        <input type="checkbox" bind:checked={anchorFaces} {...({ switch: "" } as any)} />
+        <span class="col">
+          <span>Also anchor faces from still photos (combined)</span>
+          <span class="faint small">Automatically matches &amp; anchors faces from a high-res photo folder right after revamp (~+27% time). To review &amp; edit photo matches first, leave off and run <em>Anchor faces…</em> afterwards.</span>
+        </span>
+      </label>
+      {#if anchorFaces}
+        <div class="col stills-box">
+          <div class="row stills-row">
+            <input type="text" class="grow mono small" placeholder="/path/to/wedding-photos-folder" bind:value={stillsDir} spellcheck="false" />
+            <button type="button" class="small" onclick={pickStillsFolder}>Browse…</button>
+          </div>
+          {#if needsStills}
+            <span class="warn small">Choose a folder of high-res still photos to enable combined face anchoring.</span>
+          {/if}
+        </div>
+      {/if}
       <label class="row block-row">
         <span class="col grow">
           <span>Checkpoint block size</span>
@@ -249,6 +292,9 @@
         <div class="row est-top">
           <span class="dim">Estimated time</span>
           <span class="est-time">{estimate.est_label}</span>
+          {#if estimate.face_est_label}
+            <span class="faint small">(incl. {estimate.face_est_label} faces)</span>
+          {/if}
           <span class="spacer"></span>
           <span class="mono faint">{estimate.est_frames} frames · ~{estimate.memory_gb} GB RAM</span>
         </div>
@@ -279,11 +325,20 @@
       <span class="spacer"></span>
       <button type="button" onclick={() => dialogEl?.close()}>Cancel</button>
       <!-- svelte-ignore a11y_autofocus -->
-      <button type="submit" class="primary" autofocus disabled={!validRange || submitting || estimate?.disk_ok === false}>
-        {submitting ? "Starting…" : `Start revamp${estimate ? ` (${estimate.est_label})` : ""}`}
+      <button type="submit" class="primary" autofocus disabled={!validRange || submitting || estimate?.disk_ok === false || needsStills}>
+        {submitting ? "Starting…" : `Start revamp${anchorFaces ? " + faces" : ""}${estimate ? ` (${estimate.est_label})` : ""}`}
       </button>
     </footer>
   </form>
+  {#if browsingStills}
+    <FolderBrowser
+      mode="dir"
+      start={stillsDir || "~"}
+      title="Choose high-res still photos folder"
+      onpick={(p) => { stillsDir = p; browsingStills = false; }}
+      onclose={() => (browsingStills = false)}
+    />
+  {/if}
 </dialog>
 
 <style>
@@ -361,6 +416,8 @@
   .block-row { align-items: center; gap: 10px; padding-top: 2px; }
   .block-input { gap: 4px; align-items: center; flex: none; }
   .block-input input { width: 64px; text-align: right; }
+  .stills-box { margin-left: 26px; gap: 4px; }
+  .stills-row { gap: 6px; }
   .cp-note { color: var(--ok); }
   .estimate-box {
     padding: 10px 12px;

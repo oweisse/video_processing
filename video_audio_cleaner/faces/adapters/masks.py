@@ -19,6 +19,7 @@ from ..models import ensure_model
 # 7:l_ear, 8:r_ear, 9:ear_r, 10:nose, 11:mouth, 12:u_lip, 13:l_lip,
 # 14:neck, 15:neck_l, 16:cloth, 17:hair, 18:hat
 INNER_FACE_CLASSES = (1, 2, 3, 4, 5, 10, 11, 12, 13)
+MOUTH_CLASSES = (11, 12, 13)
 EYEGLASSES_CLASS = 6
 
 
@@ -28,6 +29,8 @@ class FaceMasker:
     def __init__(self, bisenet_path: Optional[Path] = None, xseg_path: Optional[Path] = None):
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        opts.intra_op_num_threads = 4
+        opts.inter_op_num_threads = 1
         self.bisenet = ort.InferenceSession(
             str(bisenet_path or ensure_model("bisenet_34")),
             sess_options=opts,
@@ -87,14 +90,15 @@ class FaceMasker:
         self,
         src_crop512_rgb: np.ndarray,
         *,
-        erode_px: int = 6,
-        feather_px: int = 12,
+        erode_px: int = 2,
+        feather_px: int = 14,
         mouth_keep_weight: float = 1.0,
     ) -> tuple[np.ndarray, dict]:
         """Compute eroded, feathered `ParseNet AND NOT xseg_occluder` mask + diagnostics.
 
         `mouth_keep_weight` in [0, 1]: 1.0 keeps restored mouth normally, 0.0 preserves
-        original mouth pixels (driven by `mouth_evidence` when blurred/bearded).
+        base-video mouth/lip pixels using BiSeNet semantic lip classes `{11, 12, 13}`
+        (with fallback ellipse if no mouth pixels are segmented).
         """
         cls = self.parse_classes(src_crop512_rgb)
         inner = np.isin(cls, INNER_FACE_CLASSES).astype(np.float32)
@@ -111,11 +115,15 @@ class FaceMasker:
             rim_edge = np.clip(rim - cv2.erode(glasses, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))), 0, 1)
             combined = combined * (1.0 - 0.75 * rim_edge)
 
-        # Attenuate mouth zone when mouth_evidence reports no visible lip line
+        # Semantic mouth attenuation (stable, track-level weight — never per-frame strobed)
         if mouth_keep_weight < 0.999:
-            mouth_zone = np.zeros((512, 512), np.float32)
-            cv2.ellipse(mouth_zone, (256, 372), (95, 48), 0, 0, 360, 1.0, -1)
-            mouth_zone = cv2.GaussianBlur(mouth_zone, (0, 0), 12)
+            mouth_sem = np.isin(cls, MOUTH_CLASSES).astype(np.float32)
+            if float(mouth_sem.sum()) >= 80.0:
+                mouth_zone = cv2.dilate(mouth_sem, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+            else:
+                mouth_zone = np.zeros((512, 512), np.float32)
+                cv2.ellipse(mouth_zone, (256, 372), (82, 42), 0, 0, 360, 1.0, -1)
+            mouth_zone = cv2.GaussianBlur(mouth_zone, (0, 0), 14.0)
             combined = combined * (1.0 - (1.0 - mouth_keep_weight) * mouth_zone)
 
         if erode_px > 0:

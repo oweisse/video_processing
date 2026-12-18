@@ -20,6 +20,7 @@
     modeLabel = "clip",
     onclose,
     onuse,
+    onanchor,
     onresume,
   }: {
     versions: VideoRevamp[];
@@ -31,6 +32,7 @@
     modeLabel?: "clip" | "stretch";
     onclose: () => void;
     onuse: (chosen: VideoRevamp | null) => void;
+    onanchor?: (r: VideoRevamp) => void;
     onresume?: (r: VideoRevamp) => void;
   } = $props();
 
@@ -59,9 +61,29 @@
 
   const optionLabel = (r: VideoRevamp) => {
     const when = r.created ? ` · ${r.created.slice(11, 16)}` : "";
-    return `HD · ${revampLabel(r)} (${r.width}×${r.height}${when})`;
+    const prefix = r.anchored_faces ? "HD+Faces" : "HD";
+    return `${prefix} · ${revampLabel(r)} (${r.width}×${r.height}${when})`;
   };
-  const shortTitle = (r: VideoRevamp | null) => (r ? `HD · ${revampLabel(r)}` : "Original video");
+  const shortTitle = (r: VideoRevamp | null) => (r ? `${r.anchored_faces ? "HD+Faces" : "HD"} · ${revampLabel(r)}` : "Original video");
+
+  function formatAttribution(r: VideoRevamp): string {
+    const items = r.attribution ?? [];
+    if (!items.length) return "";
+    return items
+      .map((a) => {
+        if (a.summary) return a.summary;
+        const files = (a.sample_photos ?? []).slice(0, 3).join(", ");
+        const extra = a.photo_count > 3 ? ` (+${a.photo_count - 3} more)` : "";
+        return files ? `${a.display_name} from ${files}${extra}` : `${a.display_name} (${a.photo_count} photos)`;
+      })
+      .join(" · ");
+  }
+
+  const anchorTarget = $derived.by(() => {
+    if (rightRevamp && !rightRevamp.anchored_faces && rightRevamp.status !== "partial") return rightRevamp;
+    if (leftRevamp && !leftRevamp.anchored_faces && leftRevamp.status !== "partial") return leftRevamp;
+    return null;
+  });
 
   // Compute common source time window [winStart, winEnd] across the two chosen sides.
   const windowRange = $derived.by(() => {
@@ -435,9 +457,26 @@
       </span>
     </div>
 
+    {#if rightRevamp?.attribution?.length || leftRevamp?.attribution?.length}
+      <div class="attr-bar col">
+        {#if leftRevamp?.attribution?.length}
+          <div class="small"><strong class="dim">Left face refs:</strong> Taking faces of {formatAttribution(leftRevamp)}</div>
+        {/if}
+        {#if rightRevamp?.attribution?.length && rightRevamp.id !== leftRevamp?.id}
+          <div class="small"><strong class="dim">Right face refs:</strong> Taking faces of {formatAttribution(rightRevamp)}</div>
+        {/if}
+      </div>
+    {/if}
+
     <footer class="dlg-foot row">
       <span class="faint small"><kbd>Space</kbd> play/pause · <kbd>M</kbd> sound on/off · <kbd>←</kbd>/<kbd>→</kbd> ±1 s</span>
       <span class="spacer"></span>
+      {#if onanchor && anchorTarget}
+        <button type="button" onclick={() => { const t = anchorTarget; dialogEl?.close(); onanchor(t); }}
+                title="Run still-photo-anchored face restoration on this revamped HD video (lets you verify photo matches first)">
+          Anchor faces from photos…
+        </button>
+      {/if}
       {#if onresume && (rightRevamp?.resumable || leftRevamp?.resumable)}
         {@const resumableTarget = rightRevamp?.resumable ? rightRevamp : leftRevamp!}
         <button type="button" onclick={() => { onresume(resumableTarget); dialogEl?.close(); }}>
@@ -559,6 +598,13 @@
   }
   .transport { gap: 8px; }
   .scrubber { flex: 1; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
+  .attr-bar {
+    gap: 3px;
+    padding: 6px 10px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
   .small { font-size: 11px; }
   .dlg-foot {
     padding-top: 10px;

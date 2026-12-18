@@ -311,3 +311,203 @@ def test_partial_revamp_discovery_and_resume_preview(tmp_path: Path, monkeypatch
         assert st2["totals"]["checkpoints"] == 0
         rev_after = client.get("/api/library", headers={"x-vac": "1"}).json()["sources"][0]["revamps"][0]
         assert rev_after["resumable"] is False
+
+
+def test_revamp_estimate_and_commands_with_face_anchoring(tmp_path: Path):
+    base = estimate_revamp(15.0, fps=30.0, preset="hq", source_kind="tape", include_faces=False)
+    comb = estimate_revamp(15.0, fps=30.0, preset="hq", source_kind="tape", include_faces=True)
+    assert comb["include_faces"] is True
+    assert comb["face_est_seconds"] > 60
+    assert comb["face_est_label"]
+    assert comb["est_seconds"] > base["est_seconds"]
+
+    stills = str(tmp_path / "stills")
+    argv_comb = commands.revamp_video_argv(
+        "/tmp/tape.mp4", "/tmp/out", "src123", 636.0, 15.0,
+        preset="hq", stills_dir=stills, mouth_preserve=0.45,
+    )
+    assert "--stills_dir" in argv_comb and stills in argv_comb
+    assert "--mouth_preserve" in argv_comb
+
+    argv_an = commands.anchor_faces_analyze_argv(
+        "/tmp/out", "rev_1", stills, rescan_gallery=True,
+    )
+    assert "video_audio_cleaner.faces.anchor_cli" in argv_an
+    assert "analyze" in argv_an and "--rescan_gallery" in argv_an
+    assert commands.display(argv_an).startswith("anchor-faces analyze ")
+
+    argv_ap = commands.anchor_faces_apply_argv(
+        "/tmp/out", "rev_1", "ana_test1",
+        decisions={
+            "merge_people": {"person_01": ["person_16"]},
+            "excluded_filenames": ["bad.jpg"],
+            "only_person_ids": ["person_01"],
+            "display_names": {"person_01": "Rachel"},
+            "mouth_preserve": 0.42,
+            "tag": "anchored",
+        },
+    )
+    assert "apply" in argv_ap
+    assert "--decisions_json" in argv_ap
+    assert commands.display(argv_ap).startswith("anchor-faces apply ")
+
+
+def test_face_anchoring_api_preview_analysis_and_library_attribution(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VAC_GUI_SETTINGS", str(tmp_path / "settings.json"))
+    src = tmp_path / "wedding.mp4"
+    src.write_bytes(b"fake-video")
+    stills_dir = tmp_path / "stills"
+    stills_dir.mkdir()
+    (stills_dir / "photo1.jpg").write_bytes(b"jpg")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    lib = library_mod.Library(out_dir)
+    lib.gui_dir.mkdir(parents=True, exist_ok=True)
+    (lib.gui_dir / "sources.json").write_text(json.dumps([str(src)]), encoding="utf-8")
+    sid = library_mod.path_id(str(src))
+
+    # Base revamp + anchored revamp manifests
+    base_dir = out_dir / "_video_revamp" / "rev_base"
+    base_dir.mkdir(parents=True)
+    (base_dir / "restored.mp4").write_bytes(b"base-mp4")
+    (base_dir / "before_after.mp4").write_bytes(b"base-ba")
+    (base_dir / "manifest.json").write_text(json.dumps({
+        "id": "rev_base",
+        "source_id": sid,
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 636.0,
+        "duration_sec": 15.0,
+        "end_sec": 651.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "stabilize": True,
+        "white_balance": True,
+        "restored_path": str(base_dir / "restored.mp4"),
+        "before_after_path": str(base_dir / "before_after.mp4"),
+        "width": 1568,
+        "height": 1216,
+    }), encoding="utf-8")
+
+    anc_dir = out_dir / "_video_revamp" / "rev_anc"
+    anc_dir.mkdir(parents=True)
+    (anc_dir / "restored.mp4").write_bytes(b"anc-mp4")
+    (anc_dir / "before_after.mp4").write_bytes(b"anc-ba")
+    (anc_dir / "manifest.json").write_text(json.dumps({
+        "id": "rev_anc",
+        "source_id": sid,
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 636.0,
+        "duration_sec": 15.0,
+        "end_sec": 651.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "stabilize": True,
+        "white_balance": True,
+        "anchored_faces": True,
+        "base_revamp_id": "rev_base",
+        "stills_dir": str(stills_dir),
+        "attribution": [
+            {
+                "person_id": "person_01",
+                "display_name": "Rachel",
+                "summary": "Taking faces of Rachel from photo1.jpg",
+                "photo_count": 1,
+                "sample_photos": ["photo1.jpg"],
+            },
+        ],
+        "restored_path": str(anc_dir / "restored.mp4"),
+        "before_after_path": str(anc_dir / "before_after.mp4"),
+        "width": 1568,
+        "height": 1216,
+    }), encoding="utf-8")
+
+    # Fake completed analysis directory
+    an_dir = out_dir / "_faces_analyze" / "ana_abc123"
+    an_dir.mkdir(parents=True)
+    review_payload = {
+        "analysis_id": "ana_abc123",
+        "base_revamp_id": "rev_base",
+        "stills_dir": str(stills_dir),
+        "attribution": [{"person_id": "person_01", "display_name": "Rachel", "enabled_default": True}],
+        "est_seconds": 120.0,
+    }
+    (an_dir / "review.json").write_text(json.dumps(review_payload), encoding="utf-8")
+
+    app = create_app(output_dir=str(out_dir))
+    with TestClient(app) as client:
+        lib_data = client.get("/api/library", headers={"x-vac": "1"}).json()
+        revs = {r["id"]: r for r in lib_data["sources"][0]["revamps"]}
+        assert revs["rev_base"]["anchored_faces"] is False
+        assert revs["rev_anc"]["anchored_faces"] is True
+        assert revs["rev_anc"]["base_revamp_id"] == "rev_base"
+        assert revs["rev_anc"]["attribution"][0]["display_name"] == "Rachel"
+
+        est = client.get(
+            f"/api/video-revamp/estimate?source_id={sid}&start_sec=636&duration_sec=15&preset=hq&include_faces=true",
+            headers={"x-vac": "1"},
+        )
+        assert est.status_code == 200
+        assert est.json()["include_faces"] is True
+        assert est.json()["face_est_seconds"] > 60
+
+        # Combined revamp preview
+        p_comb = client.post(
+            "/api/jobs/preview",
+            json={
+                "type": "revamp_video",
+                "source_id": sid,
+                "start_sec": 636,
+                "duration_sec": 15,
+                "preset": "hq",
+                "stills_dir": str(stills_dir),
+                "mouth_preserve": 0.42,
+            },
+            headers={"x-vac": "1"},
+        )
+        assert p_comb.status_code == 200
+        assert "--stills_dir" in p_comb.json()["display"]
+
+        # Standalone analyze preview
+        p_an = client.post(
+            "/api/jobs/preview",
+            json={"type": "anchor_faces_analyze", "base_revamp_id": "rev_base", "stills_dir": str(stills_dir)},
+            headers={"x-vac": "1"},
+        )
+        assert p_an.status_code == 200
+        assert "anchor-faces analyze" in p_an.json()["display"]
+
+        # Fetch saved analysis review
+        rev_resp = client.get("/api/faces/analysis/ana_abc123", headers={"x-vac": "1"})
+        assert rev_resp.status_code == 200
+        assert rev_resp.json()["base_revamp_id"] == "rev_base"
+        assert client.get("/api/faces/analysis/ana_missing", headers={"x-vac": "1"}).status_code == 404
+        assert client.get("/api/faces/analysis/badid", headers={"x-vac": "1"}).status_code == 400
+
+        # Standalone apply preview
+        p_ap = client.post(
+            "/api/jobs/preview",
+            json={
+                "type": "anchor_faces",
+                "base_revamp_id": "rev_base",
+                "analysis_id": "ana_abc123",
+                "decisions": {
+                    "merge_people": {"person_01": ["person_16"]},
+                    "excluded_filenames": ["blur.jpg"],
+                    "only_person_ids": ["person_01"],
+                    "display_names": {"person_01": "Rachel"},
+                    "mouth_preserve": 0.45,
+                    "tag": "ceremony faces",
+                },
+            },
+            headers={"x-vac": "1"},
+        )
+        assert p_ap.status_code == 200
+        disp_ap = p_ap.json()["display"]
+        assert "anchor-faces apply" in disp_ap
+        assert "--analysis_id ana_abc123" in disp_ap
+

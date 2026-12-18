@@ -54,6 +54,7 @@ def estimate_revamp(
     preset: str = "hq",
     source_kind: str | None = None,
     block_sec: float = DEFAULT_BLOCK_SEC,
+    include_faces: bool = False,
 ) -> dict:
     """Estimate unique frame count, total runtime, checkpoints, disk, and memory for a video revamp run."""
     cfg = PRESETS.get(preset) or PRESETS["hq"]
@@ -77,7 +78,9 @@ def estimate_revamp(
     load_sec = 4.5
     infer_sec = (est_frames + overlap_frames) * cfg["s_per_frame"]
     encode_sec = dur * 0.4 + 3.0
-    total_sec = stage1_sec + load_sec + infer_sec + encode_sec
+    # Optional combined photo-anchored face pass (~1.9 s/s analyze + ~10.5 s/s MPS batched restore w/ ~1.5 faces/frame)
+    face_sec = (dur * 12.4 + 10.0) if include_faces else 0.0
+    total_sec = stage1_sec + load_sec + infer_sec + encode_sec + face_sec
 
     return {
         "preset": preset if preset in PRESETS else "hq",
@@ -88,6 +91,9 @@ def estimate_revamp(
         "s_per_frame": cfg["s_per_frame"],
         "est_seconds": int(round(total_sec)),
         "est_label": format_eta(total_sec),
+        "face_est_seconds": int(round(face_sec)),
+        "face_est_label": format_eta(face_sec) if include_faces else None,
+        "include_faces": bool(include_faces),
         "memory_gb": cfg["memory_gb"],
         "max_target_w": cfg["max_target_w"],
         "max_target_h": cfg["max_target_h"],

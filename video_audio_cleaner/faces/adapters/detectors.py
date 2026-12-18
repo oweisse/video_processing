@@ -191,34 +191,17 @@ class PoseLandmark3D:
         # Convert from [-1, 1] normalized space to pixel space in crop
         pts[:, 0:2] = (pts[:, 0:2] + 1.0) * (self.input_size * 0.5)
         pts[:, 2] *= self.input_size * 0.5
-        # Use standard 68-pt subset (last 68 points in 1k3d68 output are not always indexed directly;
-        # fallback to solvePnP on 6 canonical landmarks or 2D/3D geometry)
-        if pts.shape[0] == 68:
-            lm68 = pts
-        else:
-            lm68 = pts[:68]
-        # Compute pose via solvePnP on 6 canonical 68-pt landmarks (nose tip 30, chin 8, left eye 36, right eye 45, mouth 48, 54)
-        idx = [30, 8, 36, 45, 48, 54]
-        model_pts = np.array(
-            [
-                [0.0, 0.0, 0.0],
-                [0.0, -330.0, -65.0],
-                [-225.0, 170.0, -135.0],
-                [225.0, 170.0, -135.0],
-                [-150.0, -150.0, -125.0],
-                [150.0, -150.0, -125.0],
-            ],
-            dtype=np.float64,
-        )
-        img_pts = lm68[idx, :2].astype(np.float64)
-        f = float(self.input_size)
-        cam = np.array([[f, 0, f / 2], [0, f, f / 2], [0, 0, 1]], dtype=np.float64)
-        ok, rvec, _ = cv2.solvePnP(model_pts, img_pts, cam, np.zeros((4, 1)), flags=cv2.SOLVEPNP_EPNP)
-        yaw = pitch = roll = 0.0
-        if ok:
-            rmat, _ = cv2.Rodrigues(rvec)
-            angles, *_ = cv2.RQDecomp3x3(rmat)
-            pitch, yaw, roll = float(angles[0]), float(angles[1]), float(angles[2])
+        # InsightFace 1k3d68 outputs 1103 3D vertices where the final 68 rows are the 68 facial landmarks
+        lm68 = pts[-68:] if pts.shape[0] >= 68 else pts
+        le_c = lm68[36:42].mean(axis=0)
+        re_c = lm68[42:48].mean(axis=0)
+        eye_v = re_c - le_c
+        # Positive yaw = head turned toward image right (matching quick_yaw_from_kps5 sign convention)
+        yaw = float(np.degrees(np.arctan2(eye_v[2], max(1e-3, float(np.hypot(eye_v[0], eye_v[1]))))))
+        roll = float(np.degrees(np.arctan2(eye_v[1], max(1e-3, float(eye_v[0])))))
+        eye_mid = 0.5 * (le_c + re_c)
+        vert = lm68[8] - eye_mid
+        pitch = float(np.degrees(np.arctan2(vert[2], max(1e-3, float(vert[1])))))
 
         def _eye_ear(e: np.ndarray) -> float:
             v1 = np.linalg.norm(e[1] - e[5])

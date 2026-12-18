@@ -88,6 +88,7 @@
         white_balance: r.white_balance,
         crop_pillarbox: r.crop_pillarbox ?? true,
         block_sec: r.block_sec ?? 10,
+        stills_dir: r.stills_dir ?? undefined,
         tag: r.tag,
       });
     } catch (e) {
@@ -127,9 +128,9 @@
           {/if}
           <button class="small" onclick={() => api.retry(j.id).catch(reportError)}>Run again</button>
         {/if}
-        {#if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "revamp_video") && j.result?.output}
+        {#if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "revamp_video" || j.type === "anchor_faces") && j.result?.output}
           <button class="small" onclick={() => api.reveal(j.result!.output).catch(reportError)}>Reveal</button>
-        {:else if j.state === "done" && outputName(j)}
+        {:else if j.state === "done" && outputName(j) && j.type !== "anchor_faces_analyze" && j.type !== "anchor_faces"}
           <a href={links.output(outputName(j)!)}><button class="small primary">Compare</button></a>
         {/if}
         {#if j.state !== "running" && j.state !== "queued"}

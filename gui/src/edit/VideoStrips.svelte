@@ -25,17 +25,19 @@
   }
   function pendingRevampsFor(id: string) {
     return store.jobs
-      .filter((j) => j.type === "revamp_video" && (j.state === "queued" || j.state === "running") && j.meta?.source_id === id)
+      .filter((j) => (j.type === "revamp_video" || j.type === "anchor_faces") && (j.state === "queued" || j.state === "running") && j.meta?.source_id === id)
       .map((j) => {
         const start = Number(j.meta?.start_sec ?? 0);
         const length = Number(j.meta?.duration_sec ?? 0) || 10;
         const pct = j.progress?.total_sec ? ` ${Math.min(99, Math.round((100 * j.progress.processed_sec) / j.progress.total_sec))}%` : "";
+        const verb = j.type === "anchor_faces" ? "anchoring faces" : "revamping";
+        const waitVerb = j.type === "anchor_faces" ? "waiting to anchor faces" : "waiting to revamp";
         return { start, end: start + length,
-                 label: `${j.state === "running" ? `revamping${pct}` : "waiting to revamp"} ${formatClock(start, false)}–${formatClock(start + length, false)}` };
+                 label: `${j.state === "running" ? `${verb}${pct}` : waitVerb} ${formatClock(start, false)}–${formatClock(start + length, false)}` };
       });
   }
 
-  let { videos, current, time, marks, hearing, selectedRevamp = null, used, onseek, onrange, onpiece, onrevamp, onrevampcompare, onrevampresume, onrevampdelete, onadd, onremove, onreorder, onversion, single = false }: {
+  let { videos, current, time, marks, hearing, selectedRevamp = null, used, onseek, onrange, onpiece, onrevamp, onrevampcompare, onrevampanchor, onrevampresume, onrevampdelete, onadd, onremove, onreorder, onversion, single = false }: {
     single?: boolean; // just the strips (one video's, under the full-window Source player): no header
     videos: Source[];
     current: string | null;
@@ -46,6 +48,7 @@
     onpiece: (id: string, p: Piece, t: number) => void;
     onrevamp?: (id: string, r: VideoRevamp, t: number) => void;
     onrevampcompare?: (id: string, r: VideoRevamp) => void;
+    onrevampanchor?: (r: VideoRevamp) => void;
     onrevampresume?: (r: VideoRevamp) => void;
     onrevampdelete?: (revampId: string) => void;
     used: Set<string>; // videos with clips on the timeline (cannot be removed)
@@ -273,6 +276,7 @@
                   onpiece={(p, t) => onpiece(v.id, p, t)}
                   onrevamp={(r, t) => onrevamp?.(v.id, r, t)}
                   onrevampcompare={(r) => onrevampcompare?.(v.id, r)}
+                  {onrevampanchor}
                   {onrevampresume}
                   {onrevampdelete}
                   time={v.id === current ? time : null} selection={v.id === current ? marks : null}

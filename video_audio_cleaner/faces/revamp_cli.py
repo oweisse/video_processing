@@ -265,6 +265,12 @@ def _materialize_output(
     stats_dict: dict,
     json_mode: bool,
     raw_restored_override: Path | None = None,
+    step_offset: int = 0,
+    total_steps: int = 4,
+    anchored_faces: bool = False,
+    stills_dir: str | None = None,
+    mouth_preserve: float | None = None,
+    attribution: list[dict] | None = None,
 ) -> tuple[Path, Path, dict]:
     """Assemble completed blocks + original audio + side-by-side + manifest.json (complete or partial)."""
     is_partial = status != "complete"
@@ -275,7 +281,7 @@ def _materialize_output(
         concat_block_videos(block_paths, raw_restored)
 
     _emit(json_mode, {
-        "event": "step", "index": 3, "total": 4,
+        "event": "step", "index": 3 + step_offset, "total": total_steps,
         "title": "Saving partial video with audio" if is_partial else "Muxing original audio",
     })
     audio_m4a = run_dir / "orig_audio.m4a"
@@ -286,7 +292,7 @@ def _materialize_output(
         raw_restored.unlink(missing_ok=True)
 
     _emit(json_mode, {
-        "event": "step", "index": 4, "total": 4,
+        "event": "step", "index": 4 + step_offset, "total": total_steps,
         "title": "Building partial side-by-side preview" if is_partial else "Building side-by-side preview",
     })
     before_after_mp4 = run_dir / "before_after.mp4"
@@ -330,6 +336,10 @@ def _materialize_output(
         "block_sec": round(block_sec, 2),
         "status": "partial" if is_partial else "complete",
         "resumable": bool(is_partial),
+        "anchored_faces": bool(anchored_faces),
+        "stills_dir": stills_dir,
+        "mouth_preserve": round(mouth_preserve, 2) if mouth_preserve is not None else None,
+        "attribution": attribution or [],
         "completed_blocks": int(completed_blocks),
         "total_blocks": int(total_blocks),
         "completed_frames": int(completed_frames),
@@ -364,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--crop_pillarbox", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--block_sec", type=float, default=DEFAULT_BLOCK_SEC, help="Checkpoint block length in seconds")
     p.add_argument("--resume_run_id", type=str, default=None, help="Existing revamp run id to resume")
+    p.add_argument("--stills_dir", type=Path, default=None, help="Optional folder of high-res still photos for combined face anchoring")
+    p.add_argument("--mouth_preserve", type=float, default=0.42, help="Semantic lip preservation weight when anchoring faces")
     p.add_argument("--tag", type=str, default=None)
     p.add_argument("--progress", choices=("none", "json"), default="none")
     return p
@@ -378,6 +390,13 @@ def main(argv: list[str] | None = None) -> int:
     block_sec = max(MIN_BLOCK_SEC, min(MAX_BLOCK_SEC, float(args.block_sec)))
 
     resuming = bool(args.resume_run_id)
+    stills_dir = args.stills_dir.expanduser().resolve() if args.stills_dir else None
+    if stills_dir is not None and not stills_dir.is_dir():
+        msg = f"Reference photos folder not found: {stills_dir}"
+        _emit(json_mode, {"event": "error", "text": msg})
+        print(msg, file=sys.stderr, flush=True)
+        return 1
+    total_steps = 5 if stills_dir is not None else 4
     run_id = args.resume_run_id.strip() if resuming else _make_run_id(source_path, args.start, args.duration, args.preset)
     run_dir = output_dir / "_video_revamp" / run_id
     s1_dir = run_dir / "s1"
@@ -485,10 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         tl_path = s1_dir / "timeline.json"
         cached_clean_1x = s1_dir / "clean_1x.mov"
         if resuming and tl_path.is_file() and cached_clean_1x.is_file():
-            _emit(json_mode, {"event": "step", "index": 1, "total": 4, "title": "Reusing saved Stage 1 frames"})
+            _emit(json_mode, {"event": "step", "index": 1, "total": total_steps, "title": "Reusing saved Stage 1 frames"})
             tl = json.loads(tl_path.read_text(encoding="utf-8"))
         else:
-            _emit(json_mode, {"event": "step", "index": 1, "total": 4, "title": "De-duplicating & cropping tape frames"})
+            _emit(json_mode, {"event": "step", "index": 1, "total": total_steps, "title": "De-duplicating & cropping tape frames"})
             _emit(json_mode, {
                 "event": "progress", "prefix": "Prepare",
                 "processed_sec": 0.0, "total_sec": round(args.duration, 2),
@@ -531,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         })
 
         # Step 2: Stabilize + white-balance + block-checkpointed FlashVSR streaming restoration
-        _emit(json_mode, {"event": "step", "index": 2, "total": 4, "title": "Restoring video with FlashVSR v1.1"})
+        _emit(json_mode, {"event": "step", "index": 2, "total": total_steps, "title": "Restoring video with FlashVSR v1.1"})
         t_stream0: float | None = None
         chunks_start = 0
         est_chunk_sec = 14.0 if args.preset == "hq" else 7.5
@@ -601,6 +620,108 @@ def main(argv: list[str] | None = None) -> int:
 
         plan_data = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
         n_blocks = len(plan_data.get("blocks", [])) or 1
+        final_video_in = raw_restored
+        anchored_faces = False
+        attribution_summaries: list[dict] = []
+        extra_stats = dict(stats.__dict__)
+
+        # Optional Step 3 (combined mode): Still-photo-anchored face restoration directly on FlashVSR output
+        if stills_dir is not None:
+            from video_audio_cleaner.faces.anchor_cli import (
+                ensure_gallery,
+                format_attribution_summary,
+                suggest_merges,
+            )
+            from video_audio_cleaner.faces.stages.s2_s3_s4_analyze import run_stages_2_to_4
+            from video_audio_cleaner.faces.stages.s5_restore import run_stage5_restore
+
+            _emit(json_mode, {"event": "step", "index": 3, "total": total_steps, "title": "Anchoring faces from high-res photos"})
+            gallery, gdir = ensure_gallery(output_dir, stills_dir)
+            ana_dir = run_dir / "faces_analyze"
+            analysis = run_stages_2_to_4(tl, gallery, gdir, ana_dir, video_path=raw_restored)
+            merges = suggest_merges(gallery, min_sim=0.55)
+            auto_merges = {pid: [m["person_id"] for m in cands] for pid, cands in merges.items()}
+
+            t_face0 = time.perf_counter()
+
+            def on_face_prog(done_f: int, total_f: int, msg: str) -> None:
+                elapsed_f = max(0.01, time.perf_counter() - t_face0)
+                frac_f = max(0.02, min(0.99, done_f / max(1, total_f)))
+                eta_f = (elapsed_f / done_f) * max(0, total_f - done_f) if done_f >= 4 else max(2.0, total_f * 0.27)
+                _emit(json_mode, {
+                    "event": "progress",
+                    "prefix": msg,
+                    "processed_sec": round(total_sec * frac_f, 2),
+                    "total_sec": round(total_sec, 2),
+                    "speed": f"{done_f}/{total_f} faces",
+                    "eta_sec": round(max(0.0, eta_f), 1),
+                })
+
+            face_dir = run_dir / "faces_stage5"
+            face_rep = run_stage5_restore(
+                tl,
+                analysis,
+                gallery,
+                gdir,
+                face_dir,
+                base_video_path=raw_restored,
+                swapper_id="hyperswap_1b_256",
+                enhancer_id="codeformer",
+                fidelity=0.82,
+                gallery_blend=0.85,
+                restore_min_sim=0.33,
+                restore_max_fail=0.45,
+                relight_mode=True,
+                relight_clarity=0.10,
+                sharp_base=True,
+                input_from_base=True,
+                mouth_preserve=float(args.mouth_preserve),
+                temporal_weight=0.25,
+                erode_px=2,
+                feather_px=14,
+                min_face_w=48.0,
+                max_median_yaw=85.0,
+                merge_people=auto_merges,
+                progress_cb=on_face_prog,
+            )
+            people_by_id = {p["person_id"]: p for p in gallery["people"]}
+            by_pid_tr: dict[str, list[dict]] = {}
+            for tr in face_rep["per_track"]:
+                by_pid_tr.setdefault(tr["person_id"], []).append(tr)
+            for pid, ptrs in by_pid_tr.items():
+                pinfo = people_by_id[pid]
+                mids = [pid] + auto_merges.get(pid, [])
+                fnames = list(dict.fromkeys(
+                    f["filename"]
+                    for mid in mids
+                    for f in people_by_id[mid]["faces"]
+                    if not f.get("outlier")
+                ))
+                sec = sum(t["accepted_frames"] for t in ptrs) / max(true_fps, 1.0)
+                summary = format_attribution_summary(pinfo["display_name"], len(ptrs), sec, fnames)
+                attribution_summaries.append({
+                    "person_id": pid,
+                    "display_name": pinfo["display_name"],
+                    "summary": summary,
+                    "photo_count": len(fnames),
+                    "sample_photos": fnames[:10],
+                    "accepted_frames": sum(t["accepted_frames"] for t in ptrs),
+                    "mean_likeness": round(float(np.mean([t["mean_likeness"] for t in ptrs])), 1),
+                })
+                _emit(json_mode, {"event": "message", "level": "info", "text": summary})
+
+            if face_rep["summary"]["accepted_frames"] > 0:
+                anchored_faces = True
+                final_video_in = Path(face_rep["preview_mp4"])
+                raw_restored.unlink(missing_ok=True)
+            else:
+                _emit(json_mode, {
+                    "event": "message", "level": "warning",
+                    "text": "No matched faces met the likeness threshold — keeping the FlashVSR HD video.",
+                })
+            extra_stats["faces"] = face_rep["summary"]
+            shutil.rmtree(ana_dir, ignore_errors=True)
+
         restored_mp4, manifest_path, manifest = _materialize_output(
             run_id=run_id,
             run_dir=run_dir,
@@ -624,13 +745,21 @@ def main(argv: list[str] | None = None) -> int:
             white_balance=args.white_balance,
             crop_pillarbox=args.crop_pillarbox,
             block_sec=float(plan_data.get("block_sec", block_sec)),
-            tag=args.tag,
+            tag=(args.tag or "").strip() or ("anchored faces" if anchored_faces else None),
             status="complete",
             elapsed_sec=time.perf_counter() - t_all,
-            stats_dict=stats.__dict__,
+            stats_dict=extra_stats,
             json_mode=json_mode,
-            raw_restored_override=raw_restored,
+            raw_restored_override=final_video_in,
+            step_offset=1 if stills_dir is not None else 0,
+            total_steps=total_steps,
+            anchored_faces=anchored_faces,
+            stills_dir=str(stills_dir) if stills_dir is not None else None,
+            mouth_preserve=float(args.mouth_preserve) if stills_dir is not None else None,
+            attribution=attribution_summaries,
         )
+        if stills_dir is not None:
+            shutil.rmtree(run_dir / "faces_stage5", ignore_errors=True)
 
         _emit(json_mode, {
             "event": "result",

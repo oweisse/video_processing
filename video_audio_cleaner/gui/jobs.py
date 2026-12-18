@@ -22,6 +22,7 @@ from .. import memory
 ML_TYPES = {
     "clean", "clean_candidate", "tune", "export", "export_estimate",
     "subtitles", "subtitles_translate", "revamp_video",
+    "anchor_faces_analyze", "anchor_faces",
 }
 MAX_MESSAGES = 40
 CANCEL_LADDER = ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 3.0))

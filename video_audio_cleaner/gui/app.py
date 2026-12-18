@@ -79,7 +79,23 @@ class RevampVideoRequest(BaseModel):
     crop_pillarbox: bool = True
     block_sec: float = Field(DEFAULT_BLOCK_SEC, ge=MIN_BLOCK_SEC, le=MAX_BLOCK_SEC)
     resume_run_id: Optional[str] = None
+    stills_dir: Optional[str] = None
+    mouth_preserve: float = Field(0.42, ge=0.0, le=0.9)
     tag: Optional[str] = None
+
+
+class AnchorFacesAnalyzeRequest(BaseModel):
+    type: Literal["anchor_faces_analyze"]
+    base_revamp_id: str
+    stills_dir: str
+    rescan_gallery: bool = False
+
+
+class AnchorFacesApplyRequest(BaseModel):
+    type: Literal["anchor_faces"]
+    base_revamp_id: str
+    analysis_id: str
+    decisions: dict = Field(default_factory=dict)
 
 
 def _fmt_window(start, duration):
@@ -566,6 +582,7 @@ def create_app(output_dir=None, dialogs=None):
         duration_sec: float = Query(..., gt=0),
         preset: Literal["hq", "fast"] = "hq",
         block_sec: float = Query(DEFAULT_BLOCK_SEC, ge=MIN_BLOCK_SEC, le=MAX_BLOCK_SEC),
+        include_faces: bool = Query(False),
     ):
         src = _source(source_id)
         probe = src.get("probe") or {}
@@ -574,7 +591,8 @@ def create_app(output_dir=None, dialogs=None):
         total = probe.get("duration_sec")
         dur = min(duration_sec, max(0.5, float(total) - start_sec)) if total else duration_sec
         est = estimate_revamp(
-            dur, fps=fps, preset=preset, source_kind=src.get("source_kind"), block_sec=block_sec
+            dur, fps=fps, preset=preset, source_kind=src.get("source_kind"),
+            block_sec=block_sec, include_faces=include_faces,
         )
         disk_ok, free_gb, need_gb = check_free_disk_space(lib().output_dir, dur, preset)
         return {
@@ -584,6 +602,16 @@ def create_app(output_dir=None, dialogs=None):
             "est_disk_gb": need_gb,
             "presets": REVAMP_PRESETS,
         }
+
+    @app.get("/api/faces/analysis/{analysis_id}")
+    def get_face_analysis(analysis_id: str):
+        safe = Path(analysis_id).name
+        if safe != analysis_id or not safe.startswith("ana_"):
+            raise HTTPException(400, "Invalid analysis id")
+        path = lib().output_dir / "_faces_analyze" / safe / "review.json"
+        if not path.is_file():
+            raise HTTPException(404, "Face analysis not found")
+        return json.loads(path.read_text(encoding="utf-8"))
 
     @app.delete("/api/video-revamp/{revamp_id}")
     def delete_revamp(revamp_id: str):
@@ -771,6 +799,8 @@ def create_app(output_dir=None, dialogs=None):
                 white_balance = req.white_balance
                 crop_pillarbox = req.crop_pillarbox
                 block_sec = req.block_sec
+                stills_dir = (req.stills_dir or "").strip() or None
+                mouth_preserve = req.mouth_preserve
                 tag = (req.tag or "").strip() or None
                 completed_dur = 0.0
                 if resume_id:
@@ -786,24 +816,34 @@ def create_app(output_dir=None, dialogs=None):
                     white_balance = bool(existing.get("white_balance", True))
                     crop_pillarbox = bool(existing.get("crop_pillarbox", True))
                     block_sec = float(existing.get("block_sec") or block_sec)
+                    stills_dir = existing.get("stills_dir") or stills_dir
                     tag = existing.get("tag") or tag
                     completed_dur = float(existing.get("duration_sec") or 0.0)
+                if stills_dir:
+                    stills_path = os.path.abspath(os.path.expanduser(stills_dir))
+                    if not os.path.isdir(stills_path):
+                        raise HTTPException(400, f"Reference photos folder not found: {stills_dir}")
+                    stills_dir = stills_path
                 if not duration_sec or duration_sec <= 0:
                     raise HTTPException(400, "duration_sec must be greater than zero")
                 rem_dur = max(0.5, duration_sec - completed_dur) if resume_id else duration_sec
                 est = estimate_revamp(
                     rem_dur, fps=fps, preset=preset,
                     source_kind=source.get("source_kind"), block_sec=block_sec,
+                    include_faces=bool(stills_dir),
                 )
                 argv = commands.revamp_video_argv(
                     source["path"], out_dir, source["id"], start_sec, duration_sec,
                     preset=preset, stabilize=stabilize, white_balance=white_balance,
                     crop_pillarbox=crop_pillarbox, tag=tag,
                     block_sec=block_sec, resume_run_id=resume_id,
+                    stills_dir=stills_dir, mouth_preserve=mouth_preserve,
                 )
                 bits = [_fmt_window(start_sec, duration_sec), est["preset_label"]]
                 if stabilize:
                     bits.append("stabilized")
+                if stills_dir:
+                    bits.append("anchored faces")
                 if tag:
                     bits.append(tag)
                 prefix = "Resume revamp" if resume_id else "Revamp video"
@@ -819,10 +859,54 @@ def create_app(output_dir=None, dialogs=None):
                     "crop_pillarbox": crop_pillarbox,
                     "block_sec": block_sec,
                     "resume_run_id": resume_id,
+                    "stills_dir": stills_dir,
+                    "mouth_preserve": mouth_preserve,
                     "tag": tag,
                     "est_seconds": est["est_seconds"],
                     "est_label": est["est_label"],
                     "memory_gb": est["memory_gb"],
+                }
+            elif kind == "anchor_faces_analyze":
+                req = AnchorFacesAnalyzeRequest(**body)
+                base = lib().revamp(req.base_revamp_id)
+                if base is None:
+                    raise HTTPException(404, f"Unknown revamped video: {req.base_revamp_id}")
+                stills_path = os.path.abspath(os.path.expanduser(req.stills_dir.strip()))
+                if not os.path.isdir(stills_path):
+                    raise HTTPException(400, f"Reference photos folder not found: {req.stills_dir}")
+                argv = commands.anchor_faces_analyze_argv(
+                    out_dir, req.base_revamp_id, stills_path, rescan_gallery=req.rescan_gallery,
+                )
+                win_lbl = _fmt_window(float(base["start_sec"]), float(base["duration_sec"]))
+                title = f"Match faces · {base['source_name']} {win_lbl}"
+                meta = {
+                    "source_id": base["source_id"],
+                    "type": "anchor_faces_analyze",
+                    "base_revamp_id": req.base_revamp_id,
+                    "stills_dir": stills_path,
+                    "memory_gb": 4.0,
+                }
+            elif kind == "anchor_faces":
+                req = AnchorFacesApplyRequest(**body)
+                base = lib().revamp(req.base_revamp_id)
+                if base is None:
+                    raise HTTPException(404, f"Unknown revamped video: {req.base_revamp_id}")
+                safe_ana = Path(req.analysis_id).name
+                if safe_ana != req.analysis_id or not (Path(out_dir) / "_faces_analyze" / safe_ana / "review.json").is_file():
+                    raise HTTPException(404, f"Face analysis not found: {req.analysis_id}")
+                argv = commands.anchor_faces_apply_argv(
+                    out_dir, req.base_revamp_id, safe_ana, decisions=req.decisions,
+                )
+                win_lbl = _fmt_window(float(base["start_sec"]), float(base["duration_sec"]))
+                title = f"Anchor faces · {base['source_name']} {win_lbl}"
+                meta = {
+                    "source_id": base["source_id"],
+                    "type": "anchor_faces",
+                    "base_revamp_id": req.base_revamp_id,
+                    "analysis_id": safe_ana,
+                    "start_sec": float(base["start_sec"]),
+                    "duration_sec": float(base["duration_sec"]),
+                    "memory_gb": 6.0,
                 }
             elif kind in ("export", "export_estimate"):
                 name = body.get("project") or ""

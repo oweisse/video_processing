@@ -109,22 +109,27 @@ def run_stages_2_to_4(
     gallery_dir: Path,
     out_dir: Path,
     *,
+    video_path: Optional[Path] = None,
     det_score_min: float = 0.20,
     high_score: float = 0.50,
     match_threshold: float = 0.30,
     margin_min: float = 0.08,
     min_track_len: int = 6,
 ) -> dict:
-    """Detect faces on clean.mov, build unified bidirectional tracks, match to gallery, emit attribution."""
+    """Detect faces on video_path (or clean.mov), build unified bidirectional tracks, match to gallery, emit attribution."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     crops_dir = out_dir / "track_thumbs"
     crops_dir.mkdir(exist_ok=True)
 
-    frames_rgb = _read_video_rgb(Path(timeline["clean_2x_path"]))
+    src_video_path = Path(video_path) if video_path is not None else Path(timeline["clean_2x_path"])
+    frames_rgb = _read_video_rgb(src_video_path)
     n_frames = len(frames_rgb)
-    scene_ids = [f["scene_id"] for f in timeline["frames"]]
-    pts_secs = [f["pts_sec"] for f in timeline["frames"]]
+    scene_ids = [f["scene_id"] for f in timeline["frames"][:n_frames]]
+    pts_secs = [f["pts_sec"] for f in timeline["frames"][:n_frames]]
+    while len(scene_ids) < n_frames:
+        scene_ids.append(scene_ids[-1] if scene_ids else 0)
+        pts_secs.append((pts_secs[-1] if pts_secs else 0.0) + 1.0 / float(timeline["true_fps"]))
     true_fps = float(timeline["true_fps"])
 
     detector = SCRFDDetector(det_size=(960, 960))
@@ -441,6 +446,21 @@ def run_stages_2_to_4(
             }
         )
 
+    # Enforce same-frame person exclusivity: if two overlapping tracks claim the same person_id,
+    # keep the higher-similarity track and unassign the weaker duplicate.
+    for i in range(len(out_tracks)):
+        ti = out_tracks[i]
+        if not ti["person_id"]:
+            continue
+        for j in range(i + 1, len(out_tracks)):
+            tj = out_tracks[j]
+            if tj["person_id"] != ti["person_id"]:
+                continue
+            overlap = min(ti["end_frame"], tj["end_frame"]) - max(ti["start_frame"], tj["start_frame"]) + 1
+            if overlap >= 5:
+                loser = tj if ti["best_sim"] >= tj["best_sim"] else ti
+                loser["person_id"] = None
+
     # ---------------- Build Explicit Photo Attribution Manifest ----------------
     by_person: dict[str, list[dict]] = {}
     unmatched_tracks = []
@@ -478,6 +498,7 @@ def run_stages_2_to_4(
 
     result = {
         "timeline_path": str(Path(timeline["clean_2x_path"]).parent / "timeline.json"),
+        "video_path": str(src_video_path),
         "gallery_path": str(gallery_dir / "gallery.json"),
         "stills_dir": gallery["stills_dir"],
         "tracks_total": len(out_tracks),

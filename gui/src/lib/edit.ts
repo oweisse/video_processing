@@ -210,7 +210,7 @@ export function coveringRevamp(source: Pick<Source, "revamps"> | null, inSec: nu
 }
 
 export function revampLabel(
-  r: Pick<VideoRevamp, "preset_label" | "stabilize" | "tag"> & Partial<Pick<VideoRevamp, "status" | "duration_sec" | "requested_duration_sec">>,
+  r: Pick<VideoRevamp, "preset_label" | "stabilize" | "tag"> & Partial<Pick<VideoRevamp, "status" | "duration_sec" | "requested_duration_sec" | "anchored_faces">>,
 ): string {
   const parts = [r.preset_label || "Revamped"];
   if (r.stabilize) parts.push("stabilized");
@@ -219,6 +219,8 @@ export function revampLabel(
     const req = Math.round(r.requested_duration_sec ?? done);
     parts.push(req > done ? `partial ${done}/${req}s` : "partial");
   }
+  const hasFacesInTag = Boolean(r.tag && /face|anchor/i.test(r.tag));
+  if (r.anchored_faces && !hasFacesInTag) parts.push("anchored faces");
   if (r.tag) parts.push(r.tag);
   return parts.join(" · ");
 }

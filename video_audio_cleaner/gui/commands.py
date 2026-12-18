@@ -141,6 +141,7 @@ def display(argv):
              "clean-audio-tune", "video_audio_cleaner.export": "clean-audio-export",
              "video_audio_cleaner.subtitles_cli": "clean-audio-subtitles",
              "video_audio_cleaner.faces.revamp_cli": "revamp-video",
+             "video_audio_cleaner.faces.anchor_cli": "anchor-faces",
              "video_audio_cleaner.prep": "python -m video_audio_cleaner.prep"}
     if len(argv) > 2 and argv[1] == "-m" and argv[2] in names:
         argv = [names[argv[2]], *argv[3:]]
@@ -226,7 +227,8 @@ def faces_python():
 
 def revamp_video_argv(source_path, output_dir, source_id, start_sec, duration_sec,
                       preset="hq", stabilize=True, white_balance=True, crop_pillarbox=True,
-                      tag=None, block_sec=10.0, resume_run_id=None):
+                      tag=None, block_sec=10.0, resume_run_id=None,
+                      stills_dir=None, mouth_preserve=0.42):
     if preset not in ("hq", "fast"):
         raise ValueError("Preset must be 'hq' or 'fast'")
     if float(duration_sec) <= 0:
@@ -247,6 +249,33 @@ def revamp_video_argv(source_path, output_dir, source_id, start_sec, duration_se
     ]
     if resume_run_id:
         args += ["--resume_run_id", str(resume_run_id).strip()]
+    if stills_dir:
+        args += ["--stills_dir", str(stills_dir), "--mouth_preserve", seconds(mouth_preserve)]
     if tag:
         args += ["--tag", str(tag).strip()]
     return [faces_python(), "-m", "video_audio_cleaner.faces.revamp_cli", *args]
+
+
+def anchor_faces_analyze_argv(output_dir, base_revamp_id, stills_dir, rescan_gallery=False):
+    args = [
+        "analyze",
+        "--output_dir", str(output_dir),
+        "--base_revamp_id", str(base_revamp_id),
+        "--stills_dir", str(stills_dir),
+        "--progress", "json",
+    ]
+    if rescan_gallery:
+        args.append("--rescan_gallery")
+    return [faces_python(), "-m", "video_audio_cleaner.faces.anchor_cli", *args]
+
+
+def anchor_faces_apply_argv(output_dir, base_revamp_id, analysis_id, decisions=None):
+    args = [
+        "apply",
+        "--output_dir", str(output_dir),
+        "--base_revamp_id", str(base_revamp_id),
+        "--analysis_id", str(analysis_id),
+        "--decisions_json", json.dumps(decisions or {}, ensure_ascii=False),
+        "--progress", "json",
+    ]
+    return [faces_python(), "-m", "video_audio_cleaner.faces.anchor_cli", *args]

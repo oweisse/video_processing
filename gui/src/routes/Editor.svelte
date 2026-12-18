@@ -7,6 +7,7 @@
   import ExportDialog from "../edit/ExportDialog.svelte";
   import RevampVideoDialog from "../edit/RevampVideoDialog.svelte";
   import RevampCompareDialog from "../edit/RevampCompareDialog.svelte";
+  import AnchorFacesDialog from "../edit/AnchorFacesDialog.svelte";
   import { audioContext } from "../lib/audio";
   import { STREAM_AFTER } from "../lib/voices";
   import { versionName, versionSettings, type Piece } from "../media/pieces";
@@ -546,8 +547,9 @@
   let cleaningClip = $state<string | null>(null); // the timeline clip the open clean form is for
   let cleaningBatch = $state<BatchRow[] | null>(null);
   let candidatesFor = $state<{ plan: string; win: string; clip?: string; jobs?: string[] } | null>(null);
-  // Video revamp (FlashVSR v1.1) and side-by-side compare dialogs.
+  // Video revamp (FlashVSR v1.1), photo-anchored faces, and side-by-side compare dialogs.
   let revamping = $state<{ source: Source; start: number; end: number; clipIndex: number | null } | null>(null);
+  let anchoringRevamp = $state<VideoRevamp | null>(null);
   let comparingRevamp = $state<{
     revamp: VideoRevamp;
     versions: VideoRevamp[];
@@ -557,7 +559,7 @@
   } | null>(null);
   // Both players stop while one of these is open (it has its own player).
   $effect(() => {
-    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp) {
+    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp) {
       program?.pause();
       srcVideo?.pause();
     }
@@ -636,25 +638,26 @@
   }
   function revampJobFor(sourceId: string, inSec: number, outSec: number) {
     return store.jobs.find((j) => {
-      if (j.type !== "revamp_video" || (j.state !== "queued" && j.state !== "running") || j.meta?.source_id !== sourceId) return false;
+      if ((j.type !== "revamp_video" && j.type !== "anchor_faces") || (j.state !== "queued" && j.state !== "running") || j.meta?.source_id !== sourceId) return false;
       const start = Number(j.meta?.start_sec ?? 0);
       const dur = Number(j.meta?.duration_sec ?? 0);
       return start <= inSec + 0.5 && start + dur >= outSec - 0.5;
     }) ?? null;
   }
-  function revampProgressText(j: { state: string; step?: { title?: string } | null; progress?: { processed_sec: number; total_sec: number | null; eta_sec: number | null } | null; meta?: Record<string, any> }) {
-    if (j.state === "queued") return `waiting to revamp${j.meta?.est_label ? ` (${j.meta.est_label})` : ""}…`;
+  function revampProgressText(j: { type?: string; state: string; step?: { title?: string } | null; progress?: { processed_sec: number; total_sec: number | null; eta_sec: number | null } | null; meta?: Record<string, any> }) {
+    const isAnchor = j.type === "anchor_faces";
+    if (j.state === "queued") return `${isAnchor ? "waiting to anchor faces" : "waiting to revamp"}${j.meta?.est_label ? ` (${j.meta.est_label})` : ""}…`;
     const p = j.progress;
     if (p?.total_sec && p.total_sec > 0) {
       const pct = Math.min(99, Math.round((100 * p.processed_sec) / p.total_sec));
       const eta = p.eta_sec != null && p.eta_sec > 1 ? ` · ETA ${formatDuration(p.eta_sec)}` : "";
-      return `revamping ${pct}%${eta}`;
+      return `${isAnchor ? "anchoring faces" : "revamping"} ${pct}%${eta}`;
     }
-    return `${j.step?.title ?? "revamping video"}…`;
+    return `${j.step?.title ?? (isAnchor ? "anchoring faces" : "revamping video")}…`;
   }
-  // Notify when a revamp_video job finishes so the user can compare and choose.
+  // Notify when a revamp_video or anchor_faces job finishes so the user can compare and choose.
   const revampDoneKey = $derived(
-    store.jobs.filter((j) => j.type === "revamp_video" && j.state === "done").map((j) => j.id).join(","),
+    store.jobs.filter((j) => (j.type === "revamp_video" || j.type === "anchor_faces") && j.state === "done").map((j) => `${j.type}:${j.id}`).join(","),
   );
   let seenRevampDone: Set<string> | null = null;
   $effect(() => {
@@ -667,7 +670,12 @@
     if (!fresh.length) return;
     for (const id of fresh) seenRevampDone.add(id);
     void loadLibrary();
-    toast("Video revamp ready! Click Compare side-by-side to preview and choose Revamped HD or Original.");
+    const anyAnchor = fresh.some((x) => x.startsWith("anchor_faces:"));
+    toast(
+      anyAnchor
+        ? "Photo-anchored face restoration ready! Click Compare side-by-side to preview Original, Revamped HD, and Photo-Anchored Faces."
+        : "Video revamp ready! Click Compare side-by-side to preview and choose Revamped HD or Original.",
+    );
   });
   function cleanStretch() {
     if (!src || !markRange) return;
@@ -1122,7 +1130,7 @@
     markOut = null;
   }
   function keydown(ev: KeyboardEvent) {
-    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing) return;
+    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp) return;
     const key = ev.key.toLowerCase();
     const mod = ev.metaKey || ev.ctrlKey;
     let handled = true;
@@ -1309,11 +1317,14 @@
         <button class="small" onclick={cleanStretch} disabled={!src?.exists}
                 title="Clean the sound of the marked stretch (autotune with candidates, as in Enhance)">Clean this stretch…</button>
         {#if markRevamps.length}
+          {@const anchorTarget = (markVideo && markVideo.status !== "partial")
+            ? markVideo
+            : (markRevamps.find((r) => !r.anchored_faces && r.status !== "partial") ?? markRevamps.find((r) => r.status !== "partial") ?? null)}
           <label class="row small sound" title="Choose whether the added clip uses the revamped HD video or the original video">Picture
             <select bind:value={videoChoice}>
               <option value="__original">original video</option>
               {#each markRevamps as r (r.id)}
-                <option value={r.id}>revamped HD · {revampLabel(r)}</option>
+                <option value={r.id}>{r.anchored_faces ? "HD+Faces" : "revamped HD"} · {revampLabel(r)}</option>
               {/each}
             </select>
           </label>
@@ -1321,6 +1332,11 @@
             const chosen = markVideo ?? markRevamps[0];
             if (chosen && src && markRange) openRevampCompare(src, chosen, null, { ...markRange });
           }} title="Compare Original vs Revamped HD — or compare two revamped versions side-by-side (with or without sound)">Compare side-by-side…</button>
+          {#if anchorTarget && !(src && markRange && revampJobFor(src.id, markRange.a, markRange.b))}
+            <button class="small" onclick={() => (anchoringRevamp = anchorTarget)}
+                    title="Match faces in this revamped HD stretch against a folder of still photos (lets you verify each person & photo before applying)">
+              Anchor faces…</button>
+          {/if}
         {/if}
         {#if src && markRange}
           {@const rjob = revampJobFor(src.id, markRange.a, markRange.b)}
@@ -1393,11 +1409,11 @@
                          onseek={(id, t) => seekSource(id, t)}
                          onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
                          {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
-                         onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
+                         onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampanchor={(r) => (anchoringRevamp = r)} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
                          onadd={() => {}} onremove={() => {}} onreorder={() => {}}
                          onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
           {:else}
-            <div class="faint tiny">Green = cleaned sound · Purple = revamped HD video (click a purple bar on the strip below to re-select it).</div>
+            <div class="faint tiny">Green = cleaned sound · Purple = revamped HD · Teal = HD + anchored faces (click a bar to select, right-click to anchor faces or compare).</div>
           {/if}
         {:else if src}
           <div class="prep col">
@@ -1610,6 +1626,10 @@
           <button class="small danger" onclick={removeSelected}>Delete</button>
         </div>
         {@const clipRevamps = coveringRevamps(sourceById(c.source), c.in_sec, c.out_sec)}
+        {@const clipAnchorTarget = clipRevamps.find((r) => r.id === c.video?.revamp_id && r.status !== "partial")
+          ?? clipRevamps.find((r) => !r.anchored_faces && r.status !== "partial")
+          ?? clipRevamps.find((r) => r.status !== "partial")
+          ?? null}
         {@const rjob = revampJobFor(c.source, c.in_sec, c.out_sec)}
         <div class="row wrap subs-row">
           <span class="dim small">Picture</span>
@@ -1619,7 +1639,7 @@
                       title="Choose whether the output pane plays the revamped HD video or the original video">
                 <option value="__original">Original video</option>
                 {#each clipRevamps as r (r.id)}
-                  <option value={r.id}>Revamped HD · {revampLabel(r)} ({r.width}×{r.height})</option>
+                  <option value={r.id}>{r.anchored_faces ? "HD+Faces" : "Revamped HD"} · {revampLabel(r)} ({r.width}×{r.height})</option>
                 {/each}
               </select>
             </label>
@@ -1628,6 +1648,11 @@
               const target = clipRevamps.find((r) => r.id === c.video?.revamp_id) ?? clipRevamps[0];
               if (s && target) openRevampCompare(s, target, c.id, { a: c.in_sec, b: c.out_sec });
             }} title="Compare Original vs Revamped HD — or compare two revamped versions side-by-side (with or without sound)">Compare side-by-side…</button>
+            {#if clipAnchorTarget}
+              <button class="small" onclick={() => (anchoringRevamp = clipAnchorTarget)} disabled={!!rjob}
+                      title="Match faces in this revamped HD clip against still photos and verify matches before applying">
+                Anchor faces…</button>
+            {/if}
           {:else}
             <span class="small faint">Original video</span>
           {/if}
@@ -1720,7 +1745,7 @@
                  onseek={(id, t) => seekSource(id, t)}
                  onrange={(id, a, b) => { seekSource(id, a); markIn = a; markOut = b; }}
                  {hearing} selectedRevamp={videoChoice === "__original" ? null : videoChoice}
-                 onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
+                 onpiece={pickVersion} onrevamp={selectRevampBar} onrevampcompare={compareRevampBar} onrevampanchor={(r) => (anchoringRevamp = r)} onrevampresume={resumeRevamp} onrevampdelete={dropRevamp}
                  onadd={() => (addingVideos = true)} onremove={removeVideo} onreorder={reorderVideos}
                  onversion={(old, now) => (now ? followRename(old, now) : dropVersion(old))} />
     {/if}
@@ -1799,6 +1824,7 @@
     activeRevampId={cmpClip ? (cmpClip.video?.revamp_id ?? null) : undefined}
     modeLabel={cmpClip ? "clip" : "stretch"}
     onclose={() => (comparingRevamp = null)}
+    onanchor={(r) => (anchoringRevamp = r)}
     onresume={resumeRevamp}
     onuse={(chosen) => {
       if (cmpClip) {
@@ -1810,6 +1836,16 @@
         addClip(false, chosen);
         toast(chosen ? `Added Revamped HD (${revampLabel(chosen)}) to the output timeline.` : "Added Original video clip to the output timeline.");
       }
+    }}
+  />
+{/if}
+{#if anchoringRevamp}
+  <AnchorFacesDialog
+    revamp={anchoringRevamp}
+    onclose={() => (anchoringRevamp = null)}
+    onqueued={(job) => {
+      anchoringRevamp = null;
+      toast(`Face anchoring started (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs; when done, compare side-by-side and choose your preferred version.`);
     }}
   />
 {/if}

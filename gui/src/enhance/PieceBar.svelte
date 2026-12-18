@@ -15,7 +15,7 @@
 
   let {
     source, current = null, currentRevamp = null, strip = 34, time = null, selection = null, onseek, onrange,
-    compact = false, openPieces = true, onpiece, onrevamp, onrevampcompare, onrevampresume, onrevampdelete, tunedLane = !compact,
+    compact = false, openPieces = true, onpiece, onrevamp, onrevampcompare, onrevampanchor, onrevampresume, onrevampdelete, tunedLane = !compact,
     pending = [], pendingRevamps = [], view = null, onversion,
   }: {
     source: Source;
@@ -31,6 +31,7 @@
     onpiece?: (p: Piece, t: number) => void; // a click (not a drag) on a piece; the parent decides whether to seek
     onrevamp?: (r: VideoRevamp, t: number) => void; // single-click on a purple bar: re-selects its exact stretch & version
     onrevampcompare?: (r: VideoRevamp) => void; // double-click or right-click Compare on a purple bar
+    onrevampanchor?: (r: VideoRevamp) => void; // right-click Anchor faces from still photos on a revamped bar
     onrevampresume?: (r: VideoRevamp) => void; // resume a partial revamped stretch from its checkpoint
     onrevampdelete?: (revampId: string) => void; // deleted from right-click menu
     tunedLane?: boolean; // show tuned windows (their candidates) under the cleaned lane
@@ -195,8 +196,13 @@
 {:else if menu && menu.kind === "revamp"}
   {@const r = menu.r}
   <div class="vmenu-backdrop" role="presentation" onpointerdown={() => (menu = null)} oncontextmenu={(e) => { e.preventDefault(); menu = null; }}></div>
-  <div class="vmenu card col" role="menu" style="left:{Math.min(menu.x, innerWidth - 240)}px;top:{Math.min(menu.y, innerHeight - 140)}px">
-    <div class="faint tiny ellipsis" title={r.id}>HD · {revampLabel(r)} ({r.width}×{r.height})</div>
+  <div class="vmenu card col" role="menu" style="left:{Math.min(menu.x, innerWidth - 240)}px;top:{Math.min(menu.y, innerHeight - 170)}px">
+    <div class="faint tiny ellipsis" title={r.id}>{r.anchored_faces ? "HD+Faces" : "HD"} · {revampLabel(r)} ({r.width}×{r.height})</div>
+    {#if r.attribution?.length}
+      <div class="faint tiny ellipsis" title={r.attribution.map((a) => a.summary).join(" · ")}>
+        Faces: {r.attribution.map((a) => `${a.display_name} (${a.photo_count})`).join(", ")}
+      </div>
+    {/if}
     {#if r.resumable && onrevampresume}
       <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; onrevampresume(target); }}>
         Resume to finish ({formatClock(r.start_sec, false)}–{formatClock(r.requested_end_sec ?? r.end_sec, false)})…
@@ -204,6 +210,11 @@
     {/if}
     <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; onrevamp?.(target, target.start_sec); }}>Select stretch ({formatClock(r.start_sec, false)}–{formatClock(r.end_sec, false)})</button>
     <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; (onrevampcompare ?? ((x) => onrevamp?.(x, x.start_sec)))(target); }}>Compare side-by-side…</button>
+    {#if onrevampanchor && r.status !== "partial"}
+      <button class="item" role="menuitem" onclick={() => { const target = r; menu = null; onrevampanchor(target); }}>
+        {r.anchored_faces ? "Re-anchor faces from photos…" : "Anchor faces from photos…"}
+      </button>
+    {/if}
     <button class="item danger" role="menuitem" onclick={async () => {
       const target = r;
       menu = null;
@@ -248,20 +259,21 @@
         {@const r = item.r}
         {@const isPartial = r.status === "partial"}
         {@const lbl = `${formatClock(r.start_sec, false)}–${formatClock(r.end_sec, false)}`}
-        {@const det = `HD · ${revampLabel(r)} (${r.width}×${r.height})`}
+        {@const attrSummary = r.attribution?.length ? ` · faces: ${r.attribution.map((a) => `${a.display_name} (${a.photo_count})`).join(", ")}` : ""}
+        {@const det = `${r.anchored_faces ? "HD+Faces" : "HD"} · ${revampLabel(r)} (${r.width}×${r.height})${attrSummary}`}
         {#if isPartial && (r.requested_end_sec ?? r.end_sec) > r.end_sec + 0.5}
           <div class="block revamp-rem"
                style="{blockStyle(r.end_sec, r.requested_end_sec!)};top:{row * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
                title="Remaining unfinished portion of partial revamp — right-click the bar to Resume"></div>
         {/if}
-        <div class="block revamp" class:partial={isPartial} class:on={r.id === currentRevamp} data-revamp={r.id} role="button" tabindex="-1"
+        <div class="block revamp" class:anchored={!!r.anchored_faces} class:partial={isPartial} class:on={r.id === currentRevamp} data-revamp={r.id} role="button" tabindex="-1"
              style="{blockStyle(r.start_sec, r.end_sec)};top:{row * ROW + 2}px;height:{ROW - 2}px;line-height:{ROW - 2}px"
              style:font-size={compact ? "10px" : null}
              ondblclick={(e) => { e.stopPropagation(); onrevampcompare?.(r); }}
              onpointerenter={() => (hovered = { start: r.start_sec, end: r.end_sec, label: lbl, detail: det })}
              onpointerleave={() => (hovered = null)}
-             title="{det}{r.resumable ? ' · right-click to Resume remaining blocks' : ''} · click to select · double-click to compare side-by-side">
-          HD · {revampLabel(r)}
+             title="{det}{r.resumable ? ' · right-click to Resume remaining blocks' : ''} · click to select · double-click to compare side-by-side · right-click for menu">
+          {r.anchored_faces ? "HD+Faces" : "HD"} · {revampLabel(r)}
         </div>
       {/each}
     </div>
@@ -339,6 +351,7 @@
   .block:hover { opacity: 1; text-decoration: none; }
   .block.output { background: var(--b-color); }
   .block.revamp { background: #9b72f2; color: #fff; font-weight: 500; }
+  .block.revamp.anchored { background: linear-gradient(90deg, #2ca89b 0%, #6b7bf0 100%); color: #fff; }
   .block.revamp.partial { background: linear-gradient(90deg, #9b72f2 0%, #b785f7 82%, #e0a458 100%); border-right: 2px dashed var(--warn); }
   .block.revamp-rem { background: rgb(155 114 242 / 0.16); border: 1px dashed rgb(224 164 88 / 0.75); pointer-events: none; opacity: 0.85; }
   .block.tuned { background: var(--accent); color: #fff; }

@@ -34,6 +34,8 @@ class FaceSwapper:
         self.path = model_path or ensure_model(model_id)
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        opts.intra_op_num_threads = 4
+        opts.inter_op_num_threads = 1
         self.session = ort.InferenceSession(str(self.path), sess_options=opts, providers=["CPUExecutionProvider"])
         self.inputs = self.session.get_inputs()
         self.output_name = self.session.get_outputs()[0].name
