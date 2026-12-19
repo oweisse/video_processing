@@ -62,6 +62,31 @@
   const outputName = (j: Job) => j.result?.output?.split("/").pop() ?? null;
   const copy = (text: string) => navigator.clipboard.writeText(text);
 
+  function liveCheckpointFor(j: Job) {
+    if (j.type !== "revamp_video" || j.state !== "running") return null;
+    if (j.checkpoint?.completed_blocks) return j.checkpoint;
+    const src = (store.library?.sources ?? []).find((s) => s.id === j.meta?.source_id);
+    const start = Number(j.meta?.start_sec ?? -1);
+    const hit = (src?.revamps ?? []).find(
+      (r) =>
+        r.exists &&
+        (r.status === "in_progress" || r.id.startsWith("revamp_live_snapshot_")) &&
+        Math.abs(r.start_sec - start) <= 1.0 &&
+        (r.completed_blocks ?? 0) > 0,
+    );
+    if (!hit) return null;
+    return {
+      revamp_id: hit.id,
+      source_id: hit.source_id,
+      completed_blocks: hit.completed_blocks ?? 1,
+      total_blocks: hit.total_blocks ?? 1,
+      completed_sec: hit.duration_sec,
+      total_sec: hit.requested_duration_sec ?? hit.duration_sec,
+      restored_path: hit.restored_path,
+      preview_rev: hit.preview_rev ?? hit.completed_blocks ?? 1,
+    };
+  }
+
   function resumableRevampFor(j: Job) {
     if (j.type !== "revamp_video" || j.state === "running" || j.state === "queued" || j.state === "done") return null;
     const runId: string | null = j.result?.results?.id ?? j.meta?.resume_run_id ?? null;
@@ -116,8 +141,8 @@
         <span class="spacer"></span>
         {#if secs !== null}<span class="faint small">{formatDuration(secs)}</span>{/if}
         {#if j.state === "running"}
-          {#if j.type === "revamp_video" && j.checkpoint?.completed_blocks}
-            {@const cp = j.checkpoint}
+          {@const cp = liveCheckpointFor(j)}
+          {#if cp}
             <button class="small primary"
                     title="Watch the {Math.round(cp.completed_sec)} s completed so far side-by-side against the original while the rest keeps revamping"
                     onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, j.id)}>
@@ -157,8 +182,8 @@
         </div>
         <progress class:indeterminate={f === null} max="1" value={f ?? undefined}></progress>
         {#if j.type === "revamp_video"}
-          {#if j.checkpoint?.completed_blocks}
-            {@const cp = j.checkpoint}
+          {@const cp = liveCheckpointFor(j)}
+          {#if cp}
             <div class="row small">
               <span class="ok">✓ {cp.completed_blocks}/{cp.total_blocks} checkpoint blocks saved · {Math.round(cp.completed_sec)} of {Math.round(cp.total_sec)} s ready to preview</span>
               <span class="spacer"></span>

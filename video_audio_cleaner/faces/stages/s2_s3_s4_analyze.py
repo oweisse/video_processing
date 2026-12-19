@@ -11,7 +11,10 @@ Implements:
 """
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -123,42 +126,85 @@ def run_stages_2_to_4(
     crops_dir.mkdir(exist_ok=True)
 
     src_video_path = Path(video_path) if video_path is not None else Path(timeline["clean_2x_path"])
-    frames_rgb = _read_video_rgb(src_video_path)
-    n_frames = len(frames_rgb)
-    scene_ids = [f["scene_id"] for f in timeline["frames"][:n_frames]]
-    pts_secs = [f["pts_sec"] for f in timeline["frames"][:n_frames]]
-    while len(scene_ids) < n_frames:
-        scene_ids.append(scene_ids[-1] if scene_ids else 0)
-        pts_secs.append((pts_secs[-1] if pts_secs else 0.0) + 1.0 / float(timeline["true_fps"]))
     true_fps = float(timeline["true_fps"])
+    tl_frames = timeline.get("frames") or []
 
     detector = SCRFDDetector(det_size=(960, 960))
     pose3d = PoseLandmark3D()
     match_embedder = ArcFaceEmbedder("glintr100", grayscale=True)
 
-    # ---------------- Stage 2: Detection ----------------
+    # ---------------- Stage 2 + Pan Shifts (O(1) streaming RAM — 1 frame in memory at a time) ----------------
     per_frame_dets: list[list[dict]] = []
-    for fi, rgb in enumerate(frames_rgb):
-        dets = detector.detect(rgb, is_rgb=True, score_thresh=det_score_min, nms_iou=0.45)
-        frame_list = []
-        for di, d in enumerate(dets):
-            if max(d.width, d.height) < 32:
-                continue
-            sharp = canonical_sharpness(rgb, d.kps)
-            frame_list.append(
-                {
-                    "det_id": di,
-                    "bbox": d.bbox,
-                    "kps": d.kps,
-                    "score": float(d.score),
-                    "sharpness": float(sharp),
-                    "face_w": float(face_width_from_kps(d.kps)),
-                }
-            )
-        per_frame_dets.append(frame_list)
+    shifts: list[tuple[float, float]] = []
+    scene_ids: list[int] = []
+    pts_secs: list[float] = []
 
-    # ---------------- Stage 3: Pan-Comp Forward + Backward Track Extension ----------------
-    shifts = _estimate_pan_shifts(frames_rgb, scene_ids)
+    cap = cv2.VideoCapture(str(src_video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video for face analysis: {src_video_path}")
+    prev_gray: Optional[np.ndarray] = None
+    qw = qh = 0
+    fi = 0
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            h_f, w_f = rgb.shape[:2]
+            if fi < len(tl_frames):
+                sid = int(tl_frames[fi].get("scene_id", 0))
+                pts = float(tl_frames[fi].get("pts_sec", fi / max(true_fps, 1.0)))
+            else:
+                sid = scene_ids[-1] if scene_ids else 0
+                pts = (pts_secs[-1] + 1.0 / max(true_fps, 1.0)) if pts_secs else 0.0
+            scene_ids.append(sid)
+            pts_secs.append(pts)
+
+            # Quarter-res phaseCorrelate pan shift (O(1) RAM)
+            if qw == 0:
+                qw, qh = max(64, w_f // 4), max(64, h_f // 4)
+            cur_gray = cv2.cvtColor(cv2.resize(rgb, (qw, qh)), cv2.COLOR_RGB2GRAY).astype(np.float32)
+            if prev_gray is not None and scene_ids[fi] == scene_ids[fi - 1]:
+                (dx, dy), resp = cv2.phaseCorrelate(prev_gray, cur_gray)
+                shifts.append((float(dx) * (w_f / qw), float(dy) * (h_f / qh)) if resp > 0.15 else (0.0, 0.0))
+            else:
+                shifts.append((0.0, 0.0))
+            prev_gray = cur_gray
+
+            # Detection + sharpness + 3D pose & blink EAR while this single frame is in memory
+            dets = detector.detect(rgb, is_rgb=True, score_thresh=det_score_min, nms_iou=0.45)
+            frame_list = []
+            for di, d in enumerate(dets):
+                if max(d.width, d.height) < 32:
+                    continue
+                sharp = canonical_sharpness(rgb, d.kps)
+                try:
+                    yaw, pitch, roll, ear = pose3d.estimate(rgb, d.bbox)
+                except Exception:
+                    yaw, pitch, roll, ear = quick_yaw_from_kps5(d.kps), 0.0, 0.0, 0.30
+                frame_list.append(
+                    {
+                        "det_id": di,
+                        "bbox": d.bbox,
+                        "kps": d.kps,
+                        "score": float(d.score),
+                        "sharpness": float(sharp),
+                        "face_w": float(face_width_from_kps(d.kps)),
+                        "yaw": float(yaw),
+                        "pitch": float(pitch),
+                        "roll": float(roll),
+                        "ear": float(ear),
+                    }
+                )
+            per_frame_dets.append(frame_list)
+            fi += 1
+    finally:
+        cap.release()
+
+    n_frames = len(per_frame_dets)
+    del detector, pose3d
+    gc.collect()
 
     # Active tracks: {id, scene_id, obs: [(fi, det_dict)], last_box, vel, lost}
     tracks: list[dict] = []
@@ -295,7 +341,9 @@ def run_stages_2_to_4(
     maybe_same_pairs = {(m["person_a"], m["person_b"]) for m in gallery.get("maybe_same", [])}
     maybe_same_pairs |= {(b, a) for a, b in maybe_same_pairs}
 
-    out_tracks = []
+    # First pass over tracks: smooth landmarks & pick top-K frames per track (pure metadata, O(1) RAM)
+    track_prep: list[dict] = []
+    needed_frames: set[int] = set()
     for idx_tr, tr in enumerate(tracks, start=1):
         obs = tr["obs"]
         obs_frames = [fi for fi, _ in obs]
@@ -303,13 +351,8 @@ def run_stages_2_to_4(
         obs_w = [d["score"] * (1.0 + np.log1p(max(0.0, d["sharpness"]))) for _, d in obs]
         smoothed_kps = _smooth_kps_track(obs_frames, obs_kps, obs_w, window=9)
 
-        # Estimate pose & EAR on observed frames
         frame_records = {}
         for fi, d in obs:
-            try:
-                yaw, pitch, roll, ear = pose3d.estimate(frames_rgb[fi], d["bbox"])
-            except Exception:
-                yaw, pitch, roll, ear = quick_yaw_from_kps5(d["kps"]), 0.0, 0.0, 0.30
             frame_records[fi] = {
                 "frame": fi,
                 "pts_sec": pts_secs[fi],
@@ -318,17 +361,15 @@ def run_stages_2_to_4(
                 "score": round(d["score"], 4),
                 "sharpness": round(d["sharpness"], 1),
                 "face_w": round(d["face_w"], 1),
-                "yaw": round(yaw, 1),
-                "pitch": round(pitch, 1),
-                "roll": round(roll, 1),
-                "ear": round(ear, 3),
+                "yaw": round(d["yaw"], 1),
+                "pitch": round(d["pitch"], 1),
+                "roll": round(d["roll"], 1),
+                "ear": round(d["ear"], 3),
                 "interpolated": False,
             }
 
-        # Add interpolated gap frames (<= 10 frames)
         for fi, kps_s in smoothed_kps.items():
             if fi not in frame_records:
-                # Borrow nearest observed metadata
                 nearest = min(obs_frames, key=lambda x: abs(x - fi))
                 nb = frame_records[nearest]
                 frame_records[fi] = {
@@ -346,7 +387,6 @@ def run_stages_2_to_4(
                     "interpolated": True,
                 }
 
-        # ---------------- Stage 4: Top-K Quality-Weighted Track Identification ----------------
         ranked = sorted(
             obs,
             key=lambda item: -(
@@ -366,10 +406,70 @@ def run_stages_2_to_4(
         if not topk and ranked:
             topk = ranked[: min(3, len(ranked))]
 
+        for fi, _ in topk:
+            needed_frames.add(fi)
+        track_prep.append({
+            "idx_tr": idx_tr,
+            "tr": tr,
+            "smoothed_kps": smoothed_kps,
+            "frame_records": frame_records,
+            "topk": topk,
+        })
+
+    # Sparse streaming read for ONLY the top-K frames needed for embeddings & thumbnails (O(1) RAM)
+    # Index requests by frame number so each video frame is decoded at most once!
+    embed_reqs: dict[int, list[tuple[int, int, np.ndarray, bool]]] = {}
+    for tp_i, tp in enumerate(track_prep):
+        for k_i, (fi, _) in enumerate(tp["topk"]):
+            embed_reqs.setdefault(fi, []).append((tp_i, k_i, tp["smoothed_kps"][fi], k_i == 0))
+
+    track_embs: list[dict[int, np.ndarray]] = [{} for _ in track_prep]
+    track_thumb_paths: list[str] = [""] * len(track_prep)
+    if embed_reqs:
+        max_need = max(embed_reqs.keys())
+        cap2 = cv2.VideoCapture(str(src_video_path))
+        try:
+            fi = 0
+            while fi <= max_need:
+                ok, bgr = cap2.read()
+                if not ok:
+                    break
+                reqs = embed_reqs.get(fi)
+                if reqs:
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    for tp_i, k_i, kps_s, save_thumb in reqs:
+                        track_embs[tp_i][k_i] = match_embedder.embed(rgb, kps_s)
+                        if save_thumb:
+                            crop256, _ = warp_face(rgb, kps_s, "ffhq_256")
+                            tpath = crops_dir / f"track_{track_prep[tp_i]['idx_tr']:02d}_f{fi:04d}.jpg"
+                            cv2.imwrite(str(tpath), cv2.cvtColor(crop256, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                            track_thumb_paths[tp_i] = str(tpath)
+                fi += 1
+        finally:
+            cap2.release()
+
+    del match_embedder
+    gc.collect()
+    if sys.platform == "darwin":
+        try:
+            ctypes.CDLL("libSystem.B.dylib").malloc_zone_pressure_relief(None, 0)
+        except Exception:
+            pass
+
+    out_tracks = []
+    for tp_i, tp in enumerate(track_prep):
+        idx_tr = tp["idx_tr"]
+        tr = tp["tr"]
+        frame_records = tp["frame_records"]
+        topk = tp["topk"]
+
+        # ---------------- Stage 4: Top-K Quality-Weighted Track Identification ----------------
         topk_embs = []
         topk_wts = []
-        for fi, d in topk:
-            e = match_embedder.embed(frames_rgb[fi], smoothed_kps[fi])
+        for k_i, (fi, d) in enumerate(topk):
+            e = track_embs[tp_i].get(k_i)
+            if e is None:
+                continue
             w = d["sharpness"] * d["score"] * max(0.2, float(np.cos(np.radians(min(75.0, abs(frame_records[fi]["yaw"]))))))
             topk_embs.append(e)
             topk_wts.append(max(w, 1e-4))
@@ -415,11 +515,8 @@ def run_stages_2_to_4(
         else:
             margin = 0.0
 
-        # Save representative thumbnail of the best frame in this track
         best_fi = topk[0][0]
-        crop256, _ = warp_face(frames_rgb[best_fi], smoothed_kps[best_fi], "ffhq_256")
-        thumb_path = crops_dir / f"track_{idx_tr:02d}_f{best_fi:04d}.jpg"
-        cv2.imwrite(str(thumb_path), cv2.cvtColor(crop256, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        thumb_path = Path(track_thumb_paths[tp_i]) if track_thumb_paths[tp_i] else crops_dir / f"track_{idx_tr:02d}.jpg"
 
         sorted_fis = sorted(frame_records.keys())
         out_tracks.append(

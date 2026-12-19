@@ -64,6 +64,30 @@
       : "";
     return `${base}${pct}${eta}`;
   });
+  const currentCheckpoint = $derived.by(() => {
+    if (!current || current.type !== "revamp_video") return null;
+    if (current.checkpoint?.completed_blocks) return current.checkpoint;
+    const src = (store.library?.sources ?? []).find((s) => s.id === current.meta?.source_id);
+    const start = Number(current.meta?.start_sec ?? -1);
+    const hit = (src?.revamps ?? []).find(
+      (r) =>
+        r.exists &&
+        (r.status === "in_progress" || r.id.startsWith("revamp_live_snapshot_")) &&
+        Math.abs(r.start_sec - start) <= 1.0 &&
+        (r.completed_blocks ?? 0) > 0,
+    );
+    if (!hit) return null;
+    return {
+      revamp_id: hit.id,
+      source_id: hit.source_id,
+      completed_blocks: hit.completed_blocks ?? 1,
+      total_blocks: hit.total_blocks ?? 1,
+      completed_sec: hit.duration_sec,
+      total_sec: hit.requested_duration_sec ?? hit.duration_sec,
+      restored_path: hit.restored_path,
+      preview_rev: hit.preview_rev ?? hit.completed_blocks ?? 1,
+    };
+  });
   const timeline = $derived(
     (route.workspace === "edit" || route.workspace === "deliver") && route.parts[1] ? route.parts[1] : null,
   );
@@ -179,8 +203,8 @@
         <span class="ellipsis">{status}</span>
         {#if running.length}<span class="badge">{running.length}</span>{/if}
       </button>
-      {#if current?.type === "revamp_video" && current.checkpoint?.completed_blocks}
-        {@const cp = current.checkpoint}
+      {#if current && currentCheckpoint}
+        {@const cp = currentCheckpoint}
         <button class="small primary preview-pill"
                 title="Watch the {Math.round(cp.completed_sec)} s completed so far (block {cp.completed_blocks}/{cp.total_blocks}) side-by-side against the original"
                 onclick={() => openLiveRevampPreview(cp.revamp_id, cp.source_id, current.id)}>

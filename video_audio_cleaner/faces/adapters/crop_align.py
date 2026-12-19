@@ -143,6 +143,68 @@ def paste_back(
     return out
 
 
+def warp_to_roi_patch(
+    crop_rgb: np.ndarray,
+    mask_crop: np.ndarray,
+    M: np.ndarray,
+    frame_w: int,
+    frame_h: int,
+) -> Optional[tuple[int, int, np.ndarray, np.ndarray]]:
+    """Warp a float32 [0,1] face crop & mask into a tight uint8 frame-space ROI `(x0, y0, rgb_u8, alpha_u8)`."""
+    ch, cw = crop_rgb.shape[:2]
+    inv_M = cv2.invertAffineTransform(M.astype(np.float32))
+    corners = np.array([[0, 0, 1], [cw, 0, 1], [cw, ch, 1], [0, ch, 1]], dtype=np.float32)
+    mapped = corners @ inv_M.T
+    x0 = max(0, int(np.floor(mapped[:, 0].min())) - 4)
+    y0 = max(0, int(np.floor(mapped[:, 1].min())) - 4)
+    x1 = min(frame_w, int(np.ceil(mapped[:, 0].max())) + 4)
+    y1 = min(frame_h, int(np.ceil(mapped[:, 1].max())) + 4)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    rw, rh = x1 - x0, y1 - y0
+    roi_M = inv_M.copy()
+    roi_M[0, 2] -= float(x0)
+    roi_M[1, 2] -= float(y0)
+
+    warped = cv2.warpAffine(
+        crop_rgb.astype(np.float32),
+        roi_M,
+        (rw, rh),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    alpha = cv2.warpAffine(
+        mask_crop.astype(np.float32),
+        roi_M,
+        (rw, rh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+    rgb_u8 = (np.clip(warped, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    alpha_u8 = (np.clip(alpha, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    return x0, y0, rgb_u8, alpha_u8
+
+
+def blend_roi_patch(
+    base_rgb: np.ndarray,
+    x0: int,
+    y0: int,
+    patch_rgb_u8: np.ndarray,
+    patch_alpha_u8: np.ndarray,
+    alpha_scale: float = 1.0,
+) -> np.ndarray:
+    """In-place composite a saved tight uint8 ROI patch onto a uint8 RGB frame."""
+    rh, rw = patch_rgb_u8.shape[:2]
+    y1, x1 = y0 + rh, x0 + rw
+    alpha = (patch_alpha_u8.astype(np.float32) * (float(alpha_scale) / 255.0))[..., None]
+    roi_f = base_rgb[y0:y1, x0:x1].astype(np.float32)
+    blended = roi_f * (1.0 - alpha) + patch_rgb_u8.astype(np.float32) * alpha
+    base_rgb[y0:y1, x0:x1] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+    return base_rgb
+
+
 def canonical_sharpness(img_rgb: np.ndarray, kps5: np.ndarray) -> float:
     """Grain-stripped sharpness on canonical 112x112 aligned crop (Carbon Plan §2.4).
 

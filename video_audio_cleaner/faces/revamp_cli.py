@@ -388,7 +388,7 @@ def _publish_live_preview(
     if not plan_path.is_file():
         return None
     plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-    blocks = [BlockSpec(**b) for b in plan_data.get("blocks", [])]
+    blocks = [BlockSpec.from_dict(b) for b in plan_data.get("blocks", [])]
     cp = load_checkpoint(run_dir)
     if not cp or not blocks:
         return None
@@ -724,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
                         tag=args.tag,
                         stills_dir=str(stills_dir) if stills_dir else None,
                         mouth_preserve=float(args.mouth_preserve) if stills_dir else None,
-                        elapsed_sec=time.perf_counter() - t0,
+                        elapsed_sec=time.perf_counter() - t_all,
                     )
                     if cp_ev:
                         _emit(json_mode, {"event": "checkpoint", **cp_ev})
@@ -769,8 +769,10 @@ def main(argv: list[str] | None = None) -> int:
                 suggest_merges,
             )
             from video_audio_cleaner.faces.stages.s2_s3_s4_analyze import run_stages_2_to_4
-            from video_audio_cleaner.faces.stages.s5_restore import run_stage5_restore
+            from video_audio_cleaner.faces.stages.s5_restore import Stage5Cancelled, _release_memory, run_stage5_restore
 
+            # Release FlashVSR CPU/Metal pages before loading face models
+            _release_memory()
             _emit(json_mode, {"event": "step", "index": 3, "total": total_steps, "title": "Anchoring faces from high-res photos"})
             gallery, gdir = ensure_gallery(output_dir, stills_dir)
             ana_dir = run_dir / "faces_analyze"
@@ -794,32 +796,36 @@ def main(argv: list[str] | None = None) -> int:
                 })
 
             face_dir = run_dir / "faces_stage5"
-            face_rep = run_stage5_restore(
-                tl,
-                analysis,
-                gallery,
-                gdir,
-                face_dir,
-                base_video_path=raw_restored,
-                swapper_id="hyperswap_1b_256",
-                enhancer_id="codeformer",
-                fidelity=0.82,
-                gallery_blend=0.85,
-                restore_min_sim=0.33,
-                restore_max_fail=0.45,
-                relight_mode=True,
-                relight_clarity=0.10,
-                sharp_base=True,
-                input_from_base=True,
-                mouth_preserve=float(args.mouth_preserve),
-                temporal_weight=0.25,
-                erode_px=2,
-                feather_px=14,
-                min_face_w=48.0,
-                max_median_yaw=85.0,
-                merge_people=auto_merges,
-                progress_cb=on_face_prog,
-            )
+            try:
+                face_rep = run_stage5_restore(
+                    tl,
+                    analysis,
+                    gallery,
+                    gdir,
+                    face_dir,
+                    base_video_path=raw_restored,
+                    swapper_id="hyperswap_1b_256",
+                    enhancer_id="codeformer",
+                    fidelity=0.82,
+                    gallery_blend=0.85,
+                    restore_min_sim=0.33,
+                    restore_max_fail=0.45,
+                    relight_mode=True,
+                    relight_clarity=0.10,
+                    sharp_base=True,
+                    input_from_base=True,
+                    mouth_preserve=float(args.mouth_preserve),
+                    temporal_weight=0.25,
+                    erode_px=2,
+                    feather_px=14,
+                    min_face_w=48.0,
+                    max_median_yaw=85.0,
+                    merge_people=auto_merges,
+                    progress_cb=on_face_prog,
+                    cancel_check=cancel_event.is_set,
+                )
+            except Stage5Cancelled as exc:
+                raise RevampCancelled(str(exc)) from exc
             people_by_id = {p["person_id"]: p for p in gallery["people"]}
             by_pid_tr: dict[str, list[dict]] = {}
             for tr in face_rep["per_track"]:

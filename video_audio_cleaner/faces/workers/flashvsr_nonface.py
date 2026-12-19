@@ -333,10 +333,19 @@ def _select_device() -> str:
 
 
 def _clear_device_cache(device: str) -> None:
+    gc.collect()
     if device.startswith("cuda"):
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
     elif device.startswith("mps"):
+        torch.mps.synchronize()
         torch.mps.empty_cache()
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            ctypes.CDLL("libSystem.B.dylib").malloc_zone_pressure_relief(None, 0)
+        except Exception:
+            pass
 
 
 def _device_mem_gb(device: str) -> float:

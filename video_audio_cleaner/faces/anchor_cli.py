@@ -14,8 +14,10 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +28,7 @@ import numpy as np
 from video_audio_cleaner.faces.revamp_checkpoint import write_json_atomic
 from video_audio_cleaner.faces.stages.s0_gallery import build_gallery
 from video_audio_cleaner.faces.stages.s2_s3_s4_analyze import run_stages_2_to_4
-from video_audio_cleaner.faces.stages.s5_restore import run_stage5_restore
+from video_audio_cleaner.faces.stages.s5_restore import Stage5Cancelled, run_stage5_restore
 
 
 def _emit(json_mode: bool, payload: dict) -> None:
@@ -457,32 +459,44 @@ def run_apply_command(args, json_mode: bool) -> int:
             "eta_sec": round(max(0.0, eta), 1),
         })
 
-    rep = run_stage5_restore(
-        timeline,
-        analysis,
-        gallery,
-        gdir,
-        run_dir,
-        base_video_path=base_video,
-        swapper_id="hyperswap_1b_256",
-        enhancer_id="codeformer",
-        fidelity=0.82,
-        gallery_blend=0.85,
-        restore_min_sim=0.33,
-        restore_max_fail=0.45,
-        relight_mode=True,
-        relight_clarity=0.10,
-        sharp_base=True,
-        input_from_base=True,
-        mouth_preserve=mouth_preserve,
-        temporal_weight=0.25,
-        erode_px=2,
-        feather_px=14,
-        only_person_ids=enabled_pids,
-        merge_people=merge_people,
-        excluded_filenames=excluded_filenames,
-        progress_cb=on_face_prog,
-    )
+    cancel_event = threading.Event()
+    def _on_sig(_signum, _frame):
+        cancel_event.set()
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    try:
+        rep = run_stage5_restore(
+            timeline,
+            analysis,
+            gallery,
+            gdir,
+            run_dir,
+            base_video_path=base_video,
+            swapper_id="hyperswap_1b_256",
+            enhancer_id="codeformer",
+            fidelity=0.82,
+            gallery_blend=0.85,
+            restore_min_sim=0.33,
+            restore_max_fail=0.45,
+            relight_mode=True,
+            relight_clarity=0.10,
+            sharp_base=True,
+            input_from_base=True,
+            mouth_preserve=mouth_preserve,
+            temporal_weight=0.25,
+            erode_px=2,
+            feather_px=14,
+            only_person_ids=enabled_pids,
+            merge_people=merge_people,
+            excluded_filenames=excluded_filenames,
+            progress_cb=on_face_prog,
+            cancel_check=cancel_event.is_set,
+        )
+    except Stage5Cancelled:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        _emit(json_mode, {"event": "message", "level": "info", "text": "Face anchoring cancelled cleanly."})
+        return 130
 
     # Step 2: Mux original audio directly from base revamp's restored.mp4
     _emit(json_mode, {"event": "step", "index": 2, "total": 3, "title": "Muxing original audio"})
