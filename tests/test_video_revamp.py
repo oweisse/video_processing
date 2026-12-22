@@ -585,3 +585,128 @@ def test_live_in_progress_revamp_preview_api_and_job_checkpoint_event(tmp_path: 
         assert client.get("/api/video-revamp/does_not_exist", headers={"x-vac": "1"}).status_code == 404
 
 
+def test_face_attribution_enrichment_backfills_per_person_grades(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VAC_GUI_SETTINGS", str(tmp_path / "settings.json"))
+    src = tmp_path / "wedding.mp4"
+    src.write_bytes(b"fake-video")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    lib = library_mod.Library(out_dir)
+    lib.gui_dir.mkdir(parents=True, exist_ok=True)
+    (lib.gui_dir / "sources.json").write_text(json.dumps([str(src)]), encoding="utf-8")
+    sid = library_mod.path_id(str(src))
+
+    run_dir = out_dir / "_video_revamp" / "rev_faces_grade_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "restored.mp4").write_bytes(b"anchored-mp4")
+    (run_dir / "before_after.mp4").write_bytes(b"anchored-ba")
+
+    # Legacy manifest attribution without grade/gain/change_pct (like runs completed before grading)
+    manifest = {
+        "id": "rev_faces_grade_1",
+        "source_id": sid,
+        "source_path": str(src),
+        "source_name": src.name,
+        "start_sec": 600.0,
+        "duration_sec": 30.0,
+        "end_sec": 630.0,
+        "fps": 25.0,
+        "preset": "hq",
+        "preset_label": "High Quality",
+        "anchored_faces": True,
+        "restored_path": str(run_dir / "restored.mp4"),
+        "before_after_path": str(run_dir / "before_after.mp4"),
+        "attribution": [
+            {"person_id": "person_01", "display_name": "Yossi", "photo_count": 5, "accepted_frames": 200},
+            {"person_id": "person_02", "display_name": "Rabi", "photo_count": 4, "accepted_frames": 80},
+        ],
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # likeness_report.json with two tracks for Yossi (merged cluster) and one lower-gain track for Rabi
+    report = {
+        "per_track": [
+            {
+                "track_id": 1, "person_id": "person_01", "display_name": "Yossi",
+                "num_frames": 150, "accepted_frames": 150,
+                "mean_likeness": 96.0, "mean_delta_gain": 0.30, "mean_s_scan": 0.72,
+            },
+            {
+                "track_id": 2, "person_id": "person_99", "display_name": "Yossi",
+                "num_frames": 50, "accepted_frames": 50,
+                "mean_likeness": 92.0, "mean_delta_gain": 0.26, "mean_s_scan": 0.76,
+            },
+            {
+                "track_id": 3, "person_id": "person_02", "display_name": "Rabi",
+                "num_frames": 100, "accepted_frames": 80,
+                "mean_likeness": 66.0, "mean_delta_gain": 0.08, "mean_s_scan": 0.90,
+            },
+        ],
+    }
+    (run_dir / "likeness_report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    data = lib.rescan()
+    attrs = {a["display_name"]: a for a in data["sources"][0]["revamps"][0]["attribution"]}
+
+    yossi = attrs["Yossi"]
+    assert yossi["total_frames"] == 200
+    assert yossi["accepted_frames"] == 200
+    assert yossi["coverage_pct"] == 100.0
+    assert yossi["mean_likeness"] == 95.0  # frame-weighted (150*96 + 50*92)/200
+    assert yossi["mean_delta_gain"] == 0.29
+    assert yossi["change_pct"] == 27.0     # (1 - (150*0.72 + 50*0.76)/200) * 100
+    assert yossi["grade"] == "A+"
+
+    rabi = attrs["Rabi"]
+    assert rabi["total_frames"] == 100
+    assert rabi["coverage_pct"] == 80.0
+    assert rabi["mean_likeness"] == 66.0
+    assert rabi["change_pct"] == 10.0
+    assert rabi["grade"] == "C"
+
+
+def test_cast_prior_track_rescue_recovers_blurry_confirmed_cast_without_collisions():
+    from video_audio_cleaner.faces.track_rescue import rescue_cast_prior_tracks
+
+    tracks = [
+        # Blurry opening track of Yossi: sim=0.247 (<0.30) but huge margin 0.111 -> should rescue!
+        {
+            "track_id": 1, "start_frame": 0, "end_frame": 8, "median_face_w": 171.0,
+            "person_id": None, "best_candidate_pid": "person_02", "best_sim": 0.2475, "margin": 0.1105,
+        },
+        # Strongly confirmed Yossi track later in clip
+        {
+            "track_id": 4, "start_frame": 66, "end_frame": 128, "median_face_w": 230.0,
+            "person_id": "person_02", "best_candidate_pid": "person_02", "best_sim": 0.62, "margin": 0.35,
+        },
+        # Overlapping weak track of Yossi -> must NOT rescue (same-frame exclusivity)
+        {
+            "track_id": 5, "start_frame": 70, "end_frame": 90, "median_face_w": 120.0,
+            "person_id": None, "best_candidate_pid": "person_02", "best_sim": 0.25, "margin": 0.12,
+        },
+        # Unconfirmed bystander with high margin -> must NOT rescue
+        {
+            "track_id": 6, "start_frame": 200, "end_frame": 240, "median_face_w": 120.0,
+            "person_id": None, "best_candidate_pid": "person_99", "best_sim": 0.27, "margin": 0.14,
+        },
+        # Tiny distant head (w=20 < 48) -> must NOT rescue
+        {
+            "track_id": 7, "start_frame": 300, "end_frame": 340, "median_face_w": 20.0,
+            "person_id": None, "best_candidate_pid": "person_02", "best_sim": 0.28, "margin": 0.15,
+        },
+        # Weak margin (0.04 < 0.10) -> must NOT rescue
+        {
+            "track_id": 8, "start_frame": 400, "end_frame": 440, "median_face_w": 140.0,
+            "person_id": None, "best_candidate_pid": "person_02", "best_sim": 0.26, "margin": 0.04,
+        },
+    ]
+    rescued = rescue_cast_prior_tracks(tracks)
+    assert rescued == [1]
+    assert tracks[0]["person_id"] == "person_02"
+    assert tracks[0]["rescued_cast_prior"] is True
+    for idx in (2, 3, 4, 5):
+        assert tracks[idx]["person_id"] is None
+
+
+
+

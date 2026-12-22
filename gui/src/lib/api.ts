@@ -174,8 +174,13 @@ export interface FaceAttributionItem {
   summary: string;
   photo_count: number;
   sample_photos?: string[];
+  total_frames?: number;
   accepted_frames?: number;
+  coverage_pct?: number;
   mean_likeness?: number;
+  mean_delta_gain?: number;
+  change_pct?: number;
+  grade?: string;
 }
 
 export interface FaceAnalysisMerge {
@@ -260,6 +265,7 @@ export interface VideoRevamp {
   before_after_path: string;
   has_audio: boolean;
   has_before_after: boolean;
+  before_after_mtime?: number;
   width: number;
   height: number;
   size: number | null;

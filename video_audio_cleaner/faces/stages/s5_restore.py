@@ -699,6 +699,12 @@ def run_stage5_restore(
                 proc.stdin.write(rgb.tobytes())
                 frames_written += 1
                 fi += 1
+                if progress_cb is not None and (fi % 50 == 0 or fi == n_video_frames):
+                    progress_cb(
+                        max(1, planned_face_frames),
+                        max(1, planned_face_frames),
+                        f"Encoding final video ({fi}/{n_video_frames} frames)",
+                    )
             proc.stdin.close()
             err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
             rc = proc.wait()

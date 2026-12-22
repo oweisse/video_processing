@@ -16,7 +16,7 @@ import gc
 import json
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -106,6 +106,9 @@ def _smooth_kps_track(obs_frames: list[int], obs_kps: list[np.ndarray], obs_weig
     return smoothed
 
 
+from ..track_rescue import rescue_cast_prior_tracks
+
+
 def run_stages_2_to_4(
     timeline: dict,
     gallery: dict,
@@ -118,6 +121,7 @@ def run_stages_2_to_4(
     match_threshold: float = 0.30,
     margin_min: float = 0.08,
     min_track_len: int = 6,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict:
     """Detect faces on video_path (or clean.mov), build unified bidirectional tracks, match to gallery, emit attribution."""
     out_dir = Path(out_dir).resolve()
@@ -142,9 +146,15 @@ def run_stages_2_to_4(
     cap = cv2.VideoCapture(str(src_video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for face analysis: {src_video_path}")
+    est_total = len(tl_frames) or int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    # Reserve 85% of bar for frame-by-frame detection/pose and 15% for tracking + matching
+    prog_scale = max(1, int(round(est_total / 0.85)))
+    if progress_cb is not None:
+        progress_cb(0, prog_scale, f"Detecting faces (0/{est_total} frames)")
     prev_gray: Optional[np.ndarray] = None
     qw = qh = 0
     fi = 0
+    total_dets = 0
     try:
         while True:
             ok, bgr = cap.read()
@@ -198,11 +208,16 @@ def run_stages_2_to_4(
                     }
                 )
             per_frame_dets.append(frame_list)
+            total_dets += len(frame_list)
             fi += 1
+            if progress_cb is not None and (fi % 15 == 0 or fi == est_total):
+                progress_cb(min(fi, est_total), prog_scale, f"Detecting faces ({fi}/{est_total} frames · {total_dets} faces)")
     finally:
         cap.release()
 
     n_frames = len(per_frame_dets)
+    if progress_cb is not None:
+        progress_cb(min(n_frames, est_total), prog_scale, f"Tracking & smoothing faces ({total_dets} detections)")
     del detector, pose3d
     gc.collect()
 
@@ -427,6 +442,10 @@ def run_stages_2_to_4(
     track_thumb_paths: list[str] = [""] * len(track_prep)
     if embed_reqs:
         max_need = max(embed_reqs.keys())
+        n_embed_frames = len(embed_reqs)
+        done_embed_frames = 0
+        if progress_cb is not None:
+            progress_cb(int(round(prog_scale * 0.88)), prog_scale, f"Extracting face embeddings for {len(track_prep)} tracks")
         cap2 = cv2.VideoCapture(str(src_video_path))
         try:
             fi = 0
@@ -444,6 +463,14 @@ def run_stages_2_to_4(
                             tpath = crops_dir / f"track_{track_prep[tp_i]['idx_tr']:02d}_f{fi:04d}.jpg"
                             cv2.imwrite(str(tpath), cv2.cvtColor(crop256, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
                             track_thumb_paths[tp_i] = str(tpath)
+                    done_embed_frames += 1
+                    if progress_cb is not None and (done_embed_frames % 5 == 0 or done_embed_frames == n_embed_frames):
+                        frac_e = 0.88 + 0.10 * (done_embed_frames / max(1, n_embed_frames))
+                        progress_cb(
+                            int(round(prog_scale * frac_e)),
+                            prog_scale,
+                            f"Matching {len(track_prep)} tracks to still photos ({done_embed_frames}/{n_embed_frames} keyframes)",
+                        )
                 fi += 1
         finally:
             cap2.release()
@@ -557,6 +584,10 @@ def run_stages_2_to_4(
             if overlap >= 5:
                 loser = tj if ti["best_sim"] >= tj["best_sim"] else ti
                 loser["person_id"] = None
+
+    # Cast-prior rescue: recover blurry/occluded tracks whose #1 match is an already-confirmed
+    # person in this clip by a strong margin, without violating same-frame exclusivity.
+    rescue_cast_prior_tracks(out_tracks)
 
     # ---------------- Build Explicit Photo Attribution Manifest ----------------
     by_person: dict[str, list[dict]] = {}

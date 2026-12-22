@@ -67,7 +67,13 @@ function upsert(job: Job | { id: string; removed: true }) {
   if (i >= 0) store.jobs[i] = { ...store.jobs[i], ...job };
   else store.jobs = [job, ...store.jobs];
   if (FINISHED.has(job.state) && before && !FINISHED.has(before.state)) {
-    if (job.state === "done") toast(`Finished: ${job.title}`);
+    if (job.state === "done" && job.type === "anchor_faces_analyze" && job.meta?.base_revamp_id) {
+      const rid = String(job.meta.base_revamp_id);
+      toast(`Face matches ready: ${job.title}`, "info", {
+        label: "Review matches…",
+        run: () => void openAnchorReview(rid),
+      });
+    } else if (job.state === "done") toast(`Finished: ${job.title}`);
     else if (job.state === "failed") toast(`Failed: ${job.title}`, "error");
     void loadLibrary();
   } else if (
@@ -186,6 +192,21 @@ export async function refreshLiveRevampPreview(): Promise<VideoRevamp | null> {
 
 export function closeLiveRevampPreview() {
   livePreview.current = null;
+}
+
+export const anchorReview = $state<{ revamp: VideoRevamp | null }>({ revamp: null });
+
+export async function openAnchorReview(baseRevampId: string) {
+  try {
+    const rev = await api.revamp(baseRevampId);
+    anchorReview.revamp = rev;
+  } catch (e) {
+    reportError(e);
+  }
+}
+
+export function closeAnchorReview() {
+  anchorReview.revamp = null;
 }
 
 /** Queue fast scene-change detection for one or more videos. */

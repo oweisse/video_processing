@@ -4,13 +4,14 @@
   import { onMount } from "svelte";
   import { ltr } from "./lib/bidi";
   import { links, route, shell, WORKSPACES, type Workspace } from "./lib/router.svelte";
-  import { activeJobs, addVideos, closeLiveRevampPreview, connectEvents, livePreview, loadJobs, loadLibrary, nativePick, openLiveRevampPreview, refreshLiveRevampPreview, reportError, store, toast } from "./lib/state.svelte";
+  import { activeJobs, addVideos, anchorReview, closeAnchorReview, closeLiveRevampPreview, connectEvents, livePreview, loadJobs, loadLibrary, nativePick, openLiveRevampPreview, refreshLiveRevampPreview, reportError, store, toast } from "./lib/state.svelte";
   import { api } from "./lib/api";
   import { formatDuration } from "./lib/time";
   import FolderBrowser from "./components/FolderBrowser.svelte";
   import Icon, { type IconName } from "./components/Icon.svelte";
   import JobsDrawer from "./components/JobsDrawer.svelte";
   import ProjectChooser from "./components/ProjectChooser.svelte";
+  import AnchorFacesDialog from "./edit/AnchorFacesDialog.svelte";
   import RevampCompareDialog from "./edit/RevampCompareDialog.svelte";
   import { addToProject, VIDEO_DRAG } from "./media/projects";
   import Media from "./workspaces/Media.svelte";
@@ -255,6 +256,17 @@
     liveJobId={lp.jobId}
     onrefresh={refreshLiveRevampPreview}
     onclose={closeLiveRevampPreview}
+  />
+{/if}
+
+{#if anchorReview.revamp}
+  <AnchorFacesDialog
+    revamp={anchorReview.revamp}
+    onclose={closeAnchorReview}
+    onqueued={(job) => {
+      closeAnchorReview();
+      toast(`Face anchoring started (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs.`);
+    }}
   />
 {/if}
 

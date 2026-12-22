@@ -126,6 +126,78 @@ def _plan_summary(plan_path, plan):
     }
 
 
+def _face_grade(mean_likeness: float, mean_delta_gain: float, coverage_pct: float) -> str:
+    """Letter grade combining likeness to still photos, improvement over base, and frame coverage."""
+    gain_pts = min(100.0, max(0.0, (mean_delta_gain + 0.05) * 250.0))
+    q = 0.65 * mean_likeness + 0.20 * gain_pts + 0.15 * coverage_pct
+    if q >= 90.0 and mean_likeness >= 88.0:
+        return "A+"
+    if q >= 82.0 and mean_likeness >= 80.0:
+        return "A"
+    if q >= 75.0 and mean_likeness >= 74.0:
+        return "B+"
+    if q >= 66.0:
+        return "B"
+    if q >= 55.0:
+        return "C"
+    return "D"
+
+
+def _enrich_face_attribution(run_dir: Path, attribution: list[dict]) -> list[dict]:
+    """Attach frame-weighted per-person improvement & change grades from likeness_report.json when available."""
+    if not attribution:
+        return []
+    if all("grade" in a and "mean_delta_gain" in a for a in attribution):
+        return attribution
+    report = _load_json(run_dir / "likeness_report.json")
+    if not isinstance(report, dict):
+        report = _load_json(run_dir / "faces_stage5" / "likeness_report.json")
+    per_track = (report or {}).get("per_track") if isinstance(report, dict) else None
+    if not isinstance(per_track, list) or not per_track:
+        return attribution
+
+    # Group tracks by display_name (covers merged clusters) and by person_id
+    by_name: dict[str, list[dict]] = {}
+    by_pid: dict[str, list[dict]] = {}
+    for tr in per_track:
+        if not isinstance(tr, dict):
+            continue
+        dn = str(tr.get("display_name") or "").strip()
+        pid = str(tr.get("person_id") or "").strip()
+        if dn:
+            by_name.setdefault(dn, []).append(tr)
+        if pid:
+            by_pid.setdefault(pid, []).append(tr)
+
+    out = []
+    for item in attribution:
+        dn = str(item.get("display_name") or "").strip()
+        pid = str(item.get("person_id") or "").strip()
+        trs = by_name.get(dn) or by_pid.get(pid) or []
+        if not trs:
+            out.append(item)
+            continue
+        tot_f = sum(int(t.get("num_frames") or 0) for t in trs)
+        acc_f = sum(int(t.get("accepted_frames") or 0) for t in trs)
+        w_sum = max(1, tot_f)
+        mean_lk = sum(float(t.get("mean_likeness") or 0.0) * int(t.get("num_frames") or 0) for t in trs) / w_sum
+        mean_gain = sum(float(t.get("mean_delta_gain") or 0.0) * int(t.get("num_frames") or 0) for t in trs) / w_sum
+        mean_scan = sum(float(t.get("mean_s_scan") or 1.0) * int(t.get("num_frames") or 0) for t in trs) / w_sum
+        cov_pct = round(100.0 * acc_f / w_sum, 1)
+        change_pct = round(max(0.0, min(100.0, (1.0 - mean_scan) * 100.0)), 1)
+        out.append({
+            **item,
+            "total_frames": tot_f,
+            "accepted_frames": acc_f,
+            "coverage_pct": cov_pct,
+            "mean_likeness": round(mean_lk, 1),
+            "mean_delta_gain": round(mean_gain, 4),
+            "change_pct": change_pct,
+            "grade": _face_grade(mean_lk, mean_gain, cov_pct),
+        })
+    return out
+
+
 def scan(output_dir, extra_sources=()):
     """The project in output_dir as a JSON-ready dict (see docs/gui-design.md §5.1)."""
     output_dir = Path(output_dir)
@@ -204,7 +276,7 @@ def scan(output_dir, extra_sources=()):
             "anchored_faces": bool(rec.get("anchored_faces", False)),
             "base_revamp_id": rec.get("base_revamp_id"),
             "stills_dir": rec.get("stills_dir"),
-            "attribution": rec.get("attribution") or [],
+            "attribution": _enrich_face_attribution(run_dir, rec.get("attribution") or []),
             "requested_duration_sec": rec.get("requested_duration_sec") or rec.get("duration_sec"),
             "requested_end_sec": rec.get("requested_end_sec") or rec.get("end_sec"),
             "block_sec": rec.get("block_sec") or 10.0,
@@ -212,6 +284,7 @@ def scan(output_dir, extra_sources=()):
             "dir": str(run_dir),
             "exists": True,
             "has_before_after": ba.is_file(),
+            "before_after_mtime": int(ba.stat().st_mtime) if ba.is_file() else 0,
         }
         source_for(rec["source_path"])["revamps"].append(item)
     for path in extra_sources:

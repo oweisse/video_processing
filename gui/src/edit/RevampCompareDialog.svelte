@@ -74,19 +74,6 @@
   };
   const shortTitle = (r: VideoRevamp | null) => (r ? `${r.anchored_faces ? "HD+Faces" : "HD"} · ${revampLabel(r)}` : "Original video");
 
-  function formatAttribution(r: VideoRevamp): string {
-    const items = r.attribution ?? [];
-    if (!items.length) return "";
-    return items
-      .map((a) => {
-        if (a.summary) return a.summary;
-        const files = (a.sample_photos ?? []).slice(0, 3).join(", ");
-        const extra = a.photo_count > 3 ? ` (+${a.photo_count - 3} more)` : "";
-        return files ? `${a.display_name} from ${files}${extra}` : `${a.display_name} (${a.photo_count} photos)`;
-      })
-      .join(" · ");
-  }
-
   const anchorTarget = $derived.by(() => {
     if (rightRevamp && !rightRevamp.anchored_faces && rightRevamp.status !== "partial") return rightRevamp;
     if (leftRevamp && !leftRevamp.anchored_faces && leftRevamp.status !== "partial") return leftRevamp;
@@ -160,7 +147,9 @@
 
   const singleSpec = $derived.by(() => {
     if (useSinglePrebuilt && rightRevamp) {
-      return { url: media.file(rightRevamp.before_after_path), offset: 0 };
+      const base = media.file(rightRevamp.before_after_path);
+      const rev = rightRevamp.before_after_mtime || rightRevamp.preview_rev || 0;
+      return { url: rev ? `${base}&v=${rev}` : base, offset: 0 };
     }
     return mediaFor(view === "left" ? leftRevamp : rightRevamp);
   });
@@ -326,11 +315,21 @@
   }
 
   function onKeydown(ev: KeyboardEvent) {
-    const tag = (ev.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "SELECT") return;
-    if (ev.key === " ") {
+    const el = ev.target as HTMLElement | null;
+    const tag = el?.tagName;
+    const isTextInput =
+      el?.isContentEditable ||
+      tag === "TEXTAREA" ||
+      (tag === "INPUT" && !["range", "checkbox", "radio", "button"].includes((el as HTMLInputElement).type));
+    if (isTextInput) return;
+
+    if (ev.key === " " || ev.code === "Space") {
+      // Always play/pause on Space even if a button, select, or range slider has focus
       ev.preventDefault();
+      ev.stopPropagation();
       togglePlay();
+    } else if (tag === "SELECT") {
+      return;
     } else if (ev.key.toLowerCase() === "m") {
       ev.preventDefault();
       soundOn = !soundOn;
@@ -341,6 +340,19 @@
       ev.preventDefault();
       seekTo(localTime + (ev.shiftKey ? 5 : 1));
     }
+  }
+
+  function gradeTone(grade?: string): string {
+    if (!grade) return "mid";
+    if (grade.startsWith("A")) return "high";
+    if (grade.startsWith("B")) return "good";
+    return "mid";
+  }
+
+  function formatGain(g?: number): string {
+    if (g == null) return "";
+    const pts = Math.round(g * 100);
+    return pts >= 0 ? `+${pts}%` : `${pts}%`;
   }
 
   function handleClose() {
@@ -354,12 +366,13 @@
   const verb = $derived(modeLabel === "clip" ? "Use" : "Add");
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+
 <dialog
   bind:this={dialogEl}
   aria-labelledby="compare-dialog-title"
   {...({ closedby: "any" } as any)}
   onclose={handleClose}
-  onkeydown={onKeydown}
 >
   <header class="dlg-head row">
     <h1 id="compare-dialog-title">
@@ -383,7 +396,7 @@
     <div class="toolbar row">
       <label class="row picker">
         <span class="dim small">Left</span>
-        <select value={leftId} onchange={(e) => preserveAndSwitch(() => (leftId = (e.target as HTMLSelectElement).value))}>
+        <select value={leftId} onchange={(e) => { const sel = e.target as HTMLSelectElement; preserveAndSwitch(() => (leftId = sel.value)); sel.blur(); }}>
           <option value={ORIG}>Original video</option>
           {#each allVersions as v (v.id)}
             <option value={v.id}>{optionLabel(v)}</option>
@@ -395,7 +408,7 @@
 
       <label class="row picker">
         <span class="dim small">Right</span>
-        <select value={rightId} onchange={(e) => preserveAndSwitch(() => (rightId = (e.target as HTMLSelectElement).value))}>
+        <select value={rightId} onchange={(e) => { const sel = e.target as HTMLSelectElement; preserveAndSwitch(() => (rightId = sel.value)); sel.blur(); }}>
           <option value={ORIG}>Original video</option>
           {#each allVersions as v (v.id)}
             <option value={v.id}>{optionLabel(v)}</option>
@@ -525,13 +538,44 @@
     </div>
 
     {#if rightRevamp?.attribution?.length || leftRevamp?.attribution?.length}
+      {@const attrSides = [
+        ...(leftRevamp?.attribution?.length ? [{ label: rightRevamp?.attribution?.length && rightRevamp.id !== leftRevamp.id ? "Left faces" : "Face anchoring report", rev: leftRevamp }] : []),
+        ...(rightRevamp?.attribution?.length && rightRevamp.id !== leftRevamp?.id ? [{ label: leftRevamp?.attribution?.length ? "Right faces" : "Face anchoring report", rev: rightRevamp }] : []),
+      ]}
       <div class="attr-bar col">
-        {#if leftRevamp?.attribution?.length}
-          <div class="small"><strong class="dim">Left face refs:</strong> Taking faces of {formatAttribution(leftRevamp)}</div>
-        {/if}
-        {#if rightRevamp?.attribution?.length && rightRevamp.id !== leftRevamp?.id}
-          <div class="small"><strong class="dim">Right face refs:</strong> Taking faces of {formatAttribution(rightRevamp)}</div>
-        {/if}
+        {#each attrSides as side (side.rev.id)}
+          <div class="attr-side col">
+            <div class="row attr-head">
+              <strong class="dim small">{side.label}</strong>
+              <span class="faint tiny">Likeness = match to still photos (0–100) · Gain = identity improvement over base · Δ = visual change · Applied = % of frames passing safety gate</span>
+            </div>
+            <div class="grade-grid">
+              {#each side.rev.attribution ?? [] as a (a.person_id + a.display_name)}
+                <div class="grade-pill" title={a.summary}>
+                  {#if a.grade}
+                    <span class="grade-badge {gradeTone(a.grade)}">{a.grade}</span>
+                  {/if}
+                  <span class="g-name">{a.display_name}</span>
+                  {#if a.mean_likeness != null}
+                    <span class="g-stat mono" title="Calibrated match to still photos (0–100)">L {Math.round(a.mean_likeness)}</span>
+                  {/if}
+                  {#if a.mean_delta_gain != null}
+                    <span class="g-stat mono" class:gain-pos={a.mean_delta_gain >= 0.12} title="Identity similarity gain toward reference photos vs un-anchored base">
+                      {formatGain(a.mean_delta_gain)}
+                    </span>
+                  {/if}
+                  {#if a.change_pct != null}
+                    <span class="g-stat faint mono" title="Visual change from base video">Δ{Math.round(a.change_pct)}%</span>
+                  {/if}
+                  {#if a.coverage_pct != null}
+                    <span class="g-stat faint mono" title="{a.accepted_frames}/{a.total_frames} face frames applied">{Math.round(a.coverage_pct)}%</span>
+                  {/if}
+                  <span class="g-photos faint tiny">{a.photo_count}p</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/each}
       </div>
     {/if}
 
@@ -607,19 +651,20 @@
   }
   h1 { font-size: 13px; font-weight: 600; }
   .dlg-body {
-    padding: 12px 14px 14px;
-    gap: 10px;
+    padding: 10px 14px 12px;
+    gap: 8px;
     min-height: 0;
     flex: 1;
     overflow: auto;
   }
-  .toolbar { gap: 8px; flex-wrap: wrap; }
+  .toolbar { gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
   .live-bar {
     gap: 8px;
     padding: 6px 10px;
     background: color-mix(in srgb, #9b72f2 12%, var(--bg-raised));
     border: 1px solid color-mix(in srgb, #9b72f2 45%, var(--border));
     border-radius: var(--radius);
+    flex-shrink: 0;
   }
   .picker { gap: 5px; }
   .picker select { max-width: 260px; font-size: 11.5px; padding: 3px 6px; }
@@ -636,8 +681,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 280px;
-    max-height: 62vh;
+    flex: 1 1 auto;
+    min-height: 220px;
+    max-height: 52vh;
     overflow: hidden;
   }
   .stage.dual {
@@ -650,6 +696,8 @@
     position: relative;
     width: 100%;
     height: 100%;
+    min-height: 0;
+    max-height: 52vh;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -671,21 +719,55 @@
   }
   .pane-tag.right { color: #b99cff; }
   video {
-    width: 100%;
-    max-height: 62vh;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
     object-fit: contain;
     cursor: pointer;
     display: block;
   }
-  .transport { gap: 8px; }
+  .transport { gap: 8px; flex-shrink: 0; }
   .scrubber { flex: 1; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
   .attr-bar {
-    gap: 3px;
+    gap: 5px;
     padding: 6px 10px;
     background: var(--bg-raised);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    flex-shrink: 0;
   }
+  .attr-side { gap: 5px; }
+  .attr-head { gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .grade-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .grade-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px 3px 4px;
+    border-radius: 4px;
+    background: var(--bg-sunken);
+    border: 1px solid var(--border);
+    font-size: 11px;
+  }
+  .grade-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-weight: 700;
+    font-size: 10.5px;
+  }
+  .grade-badge.high { background: rgb(46 184 114 / 0.22); color: #52e39a; border: 1px solid rgb(46 184 114 / 0.5); }
+  .grade-badge.good { background: rgb(74 163 245 / 0.2); color: #7ac0ff; border: 1px solid rgb(74 163 245 / 0.45); }
+  .grade-badge.mid { background: rgb(235 178 66 / 0.2); color: #f5c842; border: 1px solid rgb(235 178 66 / 0.45); }
+  .g-name { font-weight: 600; color: var(--text); }
+  .g-stat { font-size: 10.5px; color: var(--text-dim); }
+  .g-stat.gain-pos { color: #52e39a; }
+  .g-photos { font-size: 10px; }
+  .tiny { font-size: 10px; }
   .small { font-size: 11px; }
   .dlg-foot {
     padding-top: 10px;

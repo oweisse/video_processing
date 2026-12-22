@@ -15,7 +15,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -170,6 +170,7 @@ def build_gallery(
     maybe_same_min: float = 0.35,
     max_photos: Optional[int] = None,
     force: bool = False,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> dict:
     """Index all photos in `stills_dir`, cluster people, save gallery.json + embeddings.npz."""
     stills_dir = Path(stills_dir).expanduser().resolve()
@@ -184,8 +185,13 @@ def build_gallery(
     if not force and gallery_json.exists() and emb_npz.exists():
         cached = json.loads(gallery_json.read_text(encoding="utf-8"))
         if cached.get("fingerprint") == fp:
+            if progress_cb is not None:
+                n_cached = int(cached.get("photos_scanned") or 1)
+                progress_cb(n_cached, n_cached, f"Using cached gallery ({n_cached} photos)")
             return cached
 
+    if progress_cb is not None:
+        progress_cb(0, 1, "Loading photo indexing models")
     detector = SCRFDDetector(det_size=(640, 640))
     pose3d = PoseLandmark3D()
     match_emb_model = ArcFaceEmbedder("glintr100", grayscale=True)
@@ -277,7 +283,11 @@ def build_gallery(
                 "faces": kept,
             }
         )
+        if progress_cb is not None:
+            progress_cb(pi + 1, max(1, len(photos)), f"Indexed photo {pi + 1}/{len(photos)} ({len(faces)} faces)")
 
+    if progress_cb is not None:
+        progress_cb(len(photos), max(1, len(photos)), f"Clustering {len(faces)} faces into people")
     clusters, maybe_same, outliers = cluster_faces_cannot_link(
         faces,
         link_min=link_min,

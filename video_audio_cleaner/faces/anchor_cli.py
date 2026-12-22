@@ -43,9 +43,9 @@ def gallery_cache_dir(output_dir: Path, stills_dir: Path) -> Path:
     return Path(output_dir).expanduser().resolve() / "_faces_gallery" / key
 
 
-def ensure_gallery(output_dir: Path, stills_dir: Path, *, force: bool = False) -> tuple[dict, Path]:
+def ensure_gallery(output_dir: Path, stills_dir: Path, *, force: bool = False, progress_cb=None) -> tuple[dict, Path]:
     gdir = gallery_cache_dir(output_dir, stills_dir)
-    gal = build_gallery(stills_dir, gdir, force=force)
+    gal = build_gallery(stills_dir, gdir, force=force, progress_cb=progress_cb)
     return gal, gdir
 
 
@@ -154,8 +154,17 @@ def _build_orig_vs_anchored_side_by_side(
     duration_sec: float,
     fps: float,
     preset_label: str,
+    base_before_after: Path | None = None,
+    display_size: list[int] | tuple[int, int] | None = None,
+    active_crop: list[int] | tuple[int, int, int, int] | None = None,
+    crop_pillarbox: bool = True,
 ) -> None:
-    """Build frame-locked Original | Photo-Anchored HD side-by-side MP4 with original audio."""
+    """Build frame-locked Original | Photo-Anchored HD side-by-side MP4 with original audio.
+
+    Preserves exact display aspect ratio and matches the active pillarbox crop used during
+    Stage 1 cleaning (reusing the left half of ``base_before_after`` when available for
+    exact 1:1 cadence alignment).
+    """
     c_anch = cv2.VideoCapture(str(anchored_video))
     ok_a, f_a = c_anch.read()
     if not ok_a:
@@ -168,17 +177,50 @@ def _build_orig_vs_anchored_side_by_side(
         half_h = 960
         half_w = max(320, int(round(half_h * (aw / float(ah)) / 2.0)) * 2)
 
-    # Decode original slice at matched fps & half_w x half_h via ffmpeg
-    orig_cmd = [
-        "ffmpeg", "-v", "error",
-        "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec + 0.5:.6f}",
-        "-i", str(orig_source),
-        "-vf", f"fps={fps:.6f},scale={half_w}:{half_h}:flags=lanczos",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
-    ]
-    orig_proc = subprocess.Popen(orig_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-    assert orig_proc.stdout is not None
+    # Prefer the left half of the base revamp's before_after.mp4 when available: it already has
+    # exact SAR normalization, exact active-picture pillarbox crop, and exact cadence alignment.
+    c_base_ba = None
+    base_ba_has_label = False
+    if base_before_after is not None and base_before_after.is_file():
+        cand = cv2.VideoCapture(str(base_before_after))
+        ok_b, f_b = cand.read()
+        if ok_b and f_b.shape[1] >= 640 and f_b.shape[0] >= 240:
+            c_base_ba = cand
+            first_base_frame = f_b
+            base_ba_has_label = True
+        else:
+            cand.release()
+            first_base_frame = None
+    else:
+        first_base_frame = None
+
+    orig_proc = None
     orig_frame_bytes = half_w * half_h * 3
+    if c_base_ba is None:
+        # Build SAR-correct, active-crop-matched, aspect-ratio-safe filtergraph for raw original
+        vf_parts = [f"fps={fps:.6f}"]
+        if display_size and len(display_size) == 2 and active_crop and len(active_crop) == 4:
+            dw, dh = int(display_size[0]), int(display_size[1])
+            cx, cy, cw, ch = (int(v) for v in active_crop)
+            vf_parts.append(f"scale={dw}:{dh}:flags=lanczos,setsar=1")
+            if crop_pillarbox and cw > 0 and ch > 0:
+                vf_parts.append(f"crop={cw}:{ch}:{cx}:{cy}")
+        else:
+            # Square-pixel normalization honoring container SAR; never distort aspect ratio
+            vf_parts.append("scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1")
+        vf_parts.append(
+            f"scale={half_w}:{half_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
+            f"pad={half_w}:{half_h}:(ow-iw)/2:(oh-ih)/2:black"
+        )
+        orig_cmd = [
+            "ffmpeg", "-v", "error",
+            "-ss", f"{start_sec:.6f}", "-t", f"{duration_sec + 0.5:.6f}",
+            "-i", str(orig_source),
+            "-vf", ",".join(vf_parts),
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ]
+        orig_proc = subprocess.Popen(orig_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        assert orig_proc.stdout is not None
 
     # Check whether audio_source has audio
     probe = subprocess.run(
@@ -208,25 +250,42 @@ def _build_orig_vs_anchored_side_by_side(
 
     idx = 0
     cur_a = f_a
+    cur_b = first_base_frame
     last_left = None
     try:
         while True:
-            buf = orig_proc.stdout.read(orig_frame_bytes)
-            if len(buf) == orig_frame_bytes:
-                left = np.frombuffer(buf, dtype=np.uint8).reshape(half_h, half_w, 3).copy()
-                last_left = left
-            elif last_left is not None:
-                left = last_left.copy()
+            if c_base_ba is not None:
+                if cur_b is not None:
+                    bh, bw = cur_b.shape[:2]
+                    left_raw = cur_b[:, : bw // 2]
+                    if left_raw.shape[1] != half_w or left_raw.shape[0] != half_h:
+                        left = cv2.resize(left_raw, (half_w, half_h), interpolation=cv2.INTER_AREA)
+                    else:
+                        left = left_raw.copy()
+                    last_left = left
+                elif last_left is not None:
+                    left = last_left.copy()
+                else:
+                    left = cv2.resize(cur_a, (half_w, half_h), interpolation=cv2.INTER_AREA)
             else:
-                left = cv2.resize(cur_a, (half_w, half_h), interpolation=cv2.INTER_AREA)
+                assert orig_proc is not None and orig_proc.stdout is not None
+                buf = orig_proc.stdout.read(orig_frame_bytes)
+                if len(buf) == orig_frame_bytes:
+                    left = np.frombuffer(buf, dtype=np.uint8).reshape(half_h, half_w, 3).copy()
+                    last_left = left
+                elif last_left is not None:
+                    left = last_left.copy()
+                else:
+                    left = cv2.resize(cur_a, (half_w, half_h), interpolation=cv2.INTER_AREA)
 
             right = cv2.resize(cur_a, (half_w, half_h), interpolation=cv2.INTER_AREA)
             t_cur = start_sec + idx / max(fps, 1.0)
             mm, ss = divmod(t_cur, 60.0)
             clock = f"{int(mm):d}:{ss:05.2f}"
 
-            cv2.rectangle(left, (12, 12), (290, 46), (0, 0, 0), -1)
-            cv2.putText(left, f"ORIGINAL  {clock}", (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (240, 240, 240), 2, cv2.LINE_AA)
+            if not base_ba_has_label:
+                cv2.rectangle(left, (12, 12), (290, 46), (0, 0, 0), -1)
+                cv2.putText(left, f"ORIGINAL  {clock}", (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (240, 240, 240), 2, cv2.LINE_AA)
             right_lbl = f"PHOTO-ANCHORED ({preset_label})  {clock}"
             cv2.rectangle(right, (12, 12), (min(half_w - 12, 28 + 13 * len(right_lbl)), 46), (0, 0, 0), -1)
             cv2.putText(right, right_lbl, (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (130, 255, 155), 2, cv2.LINE_AA)
@@ -237,17 +296,24 @@ def _build_orig_vs_anchored_side_by_side(
             ok_a, cur_a = c_anch.read()
             if not ok_a:
                 break
+            if c_base_ba is not None:
+                ok_b, next_b = c_base_ba.read()
+                cur_b = next_b if ok_b else None
         enc_proc.stdin.close()
         err = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""
         rc = enc_proc.wait()
     finally:
         c_anch.release()
-        try:
-            orig_proc.stdout.close()
-            orig_proc.terminate()
-            orig_proc.wait(timeout=2.0)
-        except Exception:
-            pass
+        if c_base_ba is not None:
+            c_base_ba.release()
+        if orig_proc is not None:
+            try:
+                if orig_proc.stdout is not None:
+                    orig_proc.stdout.close()
+                orig_proc.terminate()
+                orig_proc.wait(timeout=2.0)
+            except Exception:
+                pass
     if rc != 0:
         tmp_ba.unlink(missing_ok=True)
         raise RuntimeError(f"Side-by-side encode failed (rc={rc}): {err[-300:]}")
@@ -280,7 +346,21 @@ def run_analyze_command(args, json_mode: bool) -> int:
         raise FileNotFoundError(f"Revamped video not found: {base_video}")
 
     _emit(json_mode, {"event": "step", "index": 1, "total": 2, "title": "Indexing high-res reference photos"})
-    gallery, gdir = ensure_gallery(output_dir, stills_dir, force=bool(args.rescan_gallery))
+    t_gal0 = time.perf_counter()
+
+    def on_gal_prog(done_i: int, tot_i: int, msg: str) -> None:
+        elapsed = max(0.01, time.perf_counter() - t_gal0)
+        eta = (elapsed / done_i) * max(0, tot_i - done_i) if done_i >= 2 else None
+        _emit(json_mode, {
+            "event": "progress",
+            "prefix": msg,
+            "processed_sec": float(done_i),
+            "total_sec": float(max(1, tot_i)),
+            "speed": f"{done_i}/{tot_i} photos",
+            "eta_sec": round(eta, 1) if eta is not None else None,
+        })
+
+    gallery, gdir = ensure_gallery(output_dir, stills_dir, force=bool(args.rescan_gallery), progress_cb=on_gal_prog)
     _emit(json_mode, {
         "event": "message", "level": "info",
         "text": f"Gallery ready: {gallery['photos_scanned']} photos, {gallery['faces_detected']} faces, {gallery['people_count']} people",
@@ -298,7 +378,22 @@ def run_analyze_command(args, json_mode: bool) -> int:
         start_sec=float(base_manifest.get("start_sec", 0.0)),
         fps_hint=float(base_manifest.get("fps", 25.0)),
     )
-    res = run_stages_2_to_4(timeline, gallery, gdir, ana_dir, video_path=base_video)
+    t_ana0 = time.perf_counter()
+
+    def on_ana_prog(done_i: int, tot_i: int, msg: str) -> None:
+        elapsed = max(0.01, time.perf_counter() - t_ana0)
+        frac = max(0.01, min(0.99, done_i / max(1, tot_i)))
+        eta = (elapsed / frac) * max(0.0, 1.0 - frac) if done_i >= 15 else None
+        _emit(json_mode, {
+            "event": "progress",
+            "prefix": msg,
+            "processed_sec": round(float(done_i), 1),
+            "total_sec": round(float(max(1, tot_i)), 1),
+            "speed": msg,
+            "eta_sec": round(eta, 1) if eta is not None else None,
+        })
+
+    res = run_stages_2_to_4(timeline, gallery, gdir, ana_dir, video_path=base_video, progress_cb=on_ana_prog)
     merges = suggest_merges(gallery, min_sim=0.50)
 
     # Enrich attribution cards for the interactive review UI
@@ -398,22 +493,35 @@ def run_apply_command(args, json_mode: bool) -> int:
     enabled_pids: set[str] = set()
     merge_people: dict[str, list[str]] = {}
     excluded_filenames: dict[str, set[str]] = {}
+    merged_into_map: dict[str, str] = {}
     gallery_dirty = False
     if people_dec:
-        for pd in people_dec:
-            pid = pd.get("person_id")
-            if not pid or pid not in people_by_id:
-                continue
-            new_name = (pd.get("display_name") or "").strip()
+        dec_by_id = {pd.get("person_id"): pd for pd in people_dec if pd.get("person_id") in people_by_id}
+        # First resolve any user-driven merges (`merged_into`) into symmetric cluster groups
+        for pid, pd in dec_by_id.items():
+            target = pd.get("merged_into")
+            if target and target in people_by_id and target != pid:
+                merged_into_map[pid] = target
+
+        for pid, pd in dec_by_id.items():
+            root = merged_into_map.get(pid, pid)
+            root_pd = dec_by_id.get(root, pd)
+            new_name = (root_pd.get("display_name") or "").strip()
             if new_name and new_name != people_by_id[pid].get("display_name"):
                 people_by_id[pid]["display_name"] = new_name
                 gallery_dirty = True
-            if pd.get("enabled", True):
+            if root_pd.get("enabled", True):
                 enabled_pids.add(pid)
-            mids = [m for m in (pd.get("merge_ids") or []) if m in people_by_id and m != pid]
-            if mids:
-                merge_people[pid] = mids
-            ex = {str(x) for x in (pd.get("excluded_filenames") or []) if x}
+            mids = [m for m in (root_pd.get("merge_ids") or []) if m in people_by_id and m != pid]
+            # Also include all members of the same user-merged group symmetrically
+            group_members = [
+                other for other in dec_by_id
+                if other != pid and merged_into_map.get(other, other) == root
+            ]
+            combined_mids = list(dict.fromkeys(mids + group_members))
+            if combined_mids:
+                merge_people[pid] = combined_mids
+            ex = {str(x) for x in (root_pd.get("excluded_filenames") or []) if x}
             if ex:
                 excluded_filenames[pid] = ex
     else:
@@ -525,7 +633,8 @@ def run_apply_command(args, json_mode: bool) -> int:
     _emit(json_mode, {"event": "step", "index": 3, "total": 3, "title": "Building side-by-side preview"})
     before_after_mp4 = run_dir / "before_after.mp4"
     orig_source = Path(base_manifest["source_path"])
-    if orig_source.is_file():
+    base_ba_path = Path(base_manifest.get("before_after_path") or (base_run_dir / "before_after.mp4"))
+    if orig_source.is_file() or base_ba_path.is_file():
         _build_orig_vs_anchored_side_by_side(
             orig_source,
             restored_mp4,
@@ -535,13 +644,18 @@ def run_apply_command(args, json_mode: bool) -> int:
             duration_sec=total_sec,
             fps=float(base_manifest.get("fps", timeline["true_fps"])),
             preset_label=base_manifest.get("preset_label", "HD"),
+            base_before_after=base_ba_path if base_ba_path.is_file() else None,
+            display_size=timeline.get("display_size"),
+            active_crop=timeline.get("active_crop"),
+            crop_pillarbox=bool(base_manifest.get("crop_pillarbox", True)),
         )
 
     # Build final explicit attribution list ("Taking faces of X from photos A, B, C...")
     attribution_summaries = []
     by_pid_tracks: dict[str, list[dict]] = {}
     for tr in rep["per_track"]:
-        by_pid_tracks.setdefault(tr["person_id"], []).append(tr)
+        root_pid = merged_into_map.get(tr["person_id"], tr["person_id"])
+        by_pid_tracks.setdefault(root_pid, []).append(tr)
     fps = float(base_manifest.get("fps", timeline["true_fps"]))
     for pid, ptrs in by_pid_tracks.items():
         pinfo = people_by_id[pid]
@@ -553,7 +667,24 @@ def run_apply_command(args, json_mode: bool) -> int:
             for f in people_by_id[mid]["faces"]
             if not f.get("outlier") and f["filename"] not in excl
         ))
-        sec = sum(t["accepted_frames"] for t in ptrs) / max(fps, 1.0)
+        tot_f = sum(int(t.get("num_frames") or 0) for t in ptrs)
+        acc_f = sum(int(t.get("accepted_frames") or 0) for t in ptrs)
+        w_sum = max(1, tot_f)
+        mean_lk = sum(float(t.get("mean_likeness") or 0.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+        mean_gain = sum(float(t.get("mean_delta_gain") or 0.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+        mean_scan = sum(float(t.get("mean_s_scan") or 1.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+        cov_pct = round(100.0 * acc_f / w_sum, 1)
+        change_pct = round(max(0.0, min(100.0, (1.0 - mean_scan) * 100.0)), 1)
+        gain_pts = min(100.0, max(0.0, (mean_gain + 0.05) * 250.0))
+        q_score = 0.65 * mean_lk + 0.20 * gain_pts + 0.15 * cov_pct
+        grade = (
+            "A+" if q_score >= 90.0 and mean_lk >= 88.0 else
+            "A" if q_score >= 82.0 and mean_lk >= 80.0 else
+            "B+" if q_score >= 75.0 and mean_lk >= 74.0 else
+            "B" if q_score >= 66.0 else
+            "C" if q_score >= 55.0 else "D"
+        )
+        sec = acc_f / max(fps, 1.0)
         summary = format_attribution_summary(pinfo["display_name"], len(ptrs), sec, fnames)
         attribution_summaries.append({
             "person_id": pid,
@@ -561,8 +692,13 @@ def run_apply_command(args, json_mode: bool) -> int:
             "summary": summary,
             "photo_count": len(fnames),
             "sample_photos": fnames[:10],
-            "accepted_frames": sum(t["accepted_frames"] for t in ptrs),
-            "mean_likeness": round(float(np.mean([t["mean_likeness"] for t in ptrs])), 1),
+            "total_frames": tot_f,
+            "accepted_frames": acc_f,
+            "coverage_pct": cov_pct,
+            "mean_likeness": round(mean_lk, 1),
+            "mean_delta_gain": round(mean_gain, 4),
+            "change_pct": change_pct,
+            "grade": grade,
         })
         _emit(json_mode, {"event": "message", "level": "info", "text": summary})
 

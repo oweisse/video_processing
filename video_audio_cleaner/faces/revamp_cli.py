@@ -774,9 +774,26 @@ def main(argv: list[str] | None = None) -> int:
             # Release FlashVSR CPU/Metal pages before loading face models
             _release_memory()
             _emit(json_mode, {"event": "step", "index": 3, "total": total_steps, "title": "Anchoring faces from high-res photos"})
-            gallery, gdir = ensure_gallery(output_dir, stills_dir)
+            t_ana0 = time.perf_counter()
+
+            def on_comb_ana_prog(done_i: int, tot_i: int, msg: str) -> None:
+                elapsed_a = max(0.01, time.perf_counter() - t_ana0)
+                frac_a = max(0.01, min(0.99, done_i / max(1, tot_i)))
+                eta_a = (elapsed_a / frac_a) * max(0.0, 1.0 - frac_a) if done_i >= 15 else None
+                # Allocate first 15% of Step 3 bar to face detection/matching, 85% to restoration
+                _emit(json_mode, {
+                    "event": "progress",
+                    "prefix": msg,
+                    "processed_sec": round(total_sec * (0.15 * frac_a), 2),
+                    "total_sec": round(total_sec, 2),
+                    "speed": msg,
+                    "eta_sec": round(eta_a, 1) if eta_a is not None else None,
+                })
+
+            gallery, gdir = ensure_gallery(output_dir, stills_dir, progress_cb=on_comb_ana_prog)
             ana_dir = run_dir / "faces_analyze"
-            analysis = run_stages_2_to_4(tl, gallery, gdir, ana_dir, video_path=raw_restored)
+            t_ana0 = time.perf_counter()
+            analysis = run_stages_2_to_4(tl, gallery, gdir, ana_dir, video_path=raw_restored, progress_cb=on_comb_ana_prog)
             merges = suggest_merges(gallery, min_sim=0.55)
             auto_merges = {pid: [m["person_id"] for m in cands] for pid, cands in merges.items()}
 
@@ -784,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
 
             def on_face_prog(done_f: int, total_f: int, msg: str) -> None:
                 elapsed_f = max(0.01, time.perf_counter() - t_face0)
-                frac_f = max(0.02, min(0.99, done_f / max(1, total_f)))
+                frac_f = 0.15 + 0.84 * max(0.0, min(1.0, done_f / max(1, total_f)))
                 eta_f = (elapsed_f / done_f) * max(0, total_f - done_f) if done_f >= 4 else max(2.0, total_f * 0.27)
                 _emit(json_mode, {
                     "event": "progress",
@@ -839,7 +856,24 @@ def main(argv: list[str] | None = None) -> int:
                     for f in people_by_id[mid]["faces"]
                     if not f.get("outlier")
                 ))
-                sec = sum(t["accepted_frames"] for t in ptrs) / max(true_fps, 1.0)
+                tot_f = sum(int(t.get("num_frames") or 0) for t in ptrs)
+                acc_f = sum(int(t.get("accepted_frames") or 0) for t in ptrs)
+                w_sum = max(1, tot_f)
+                mean_lk = sum(float(t.get("mean_likeness") or 0.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+                mean_gain = sum(float(t.get("mean_delta_gain") or 0.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+                mean_scan = sum(float(t.get("mean_s_scan") or 1.0) * int(t.get("num_frames") or 0) for t in ptrs) / w_sum
+                cov_pct = round(100.0 * acc_f / w_sum, 1)
+                change_pct = round(max(0.0, min(100.0, (1.0 - mean_scan) * 100.0)), 1)
+                gain_pts = min(100.0, max(0.0, (mean_gain + 0.05) * 250.0))
+                q_score = 0.65 * mean_lk + 0.20 * gain_pts + 0.15 * cov_pct
+                grade = (
+                    "A+" if q_score >= 90.0 and mean_lk >= 88.0 else
+                    "A" if q_score >= 82.0 and mean_lk >= 80.0 else
+                    "B+" if q_score >= 75.0 and mean_lk >= 74.0 else
+                    "B" if q_score >= 66.0 else
+                    "C" if q_score >= 55.0 else "D"
+                )
+                sec = acc_f / max(true_fps, 1.0)
                 summary = format_attribution_summary(pinfo["display_name"], len(ptrs), sec, fnames)
                 attribution_summaries.append({
                     "person_id": pid,
@@ -847,8 +881,13 @@ def main(argv: list[str] | None = None) -> int:
                     "summary": summary,
                     "photo_count": len(fnames),
                     "sample_photos": fnames[:10],
-                    "accepted_frames": sum(t["accepted_frames"] for t in ptrs),
-                    "mean_likeness": round(float(np.mean([t["mean_likeness"] for t in ptrs])), 1),
+                    "total_frames": tot_f,
+                    "accepted_frames": acc_f,
+                    "coverage_pct": cov_pct,
+                    "mean_likeness": round(mean_lk, 1),
+                    "mean_delta_gain": round(mean_gain, 4),
+                    "change_pct": change_pct,
+                    "grade": grade,
                 })
                 _emit(json_mode, {"event": "message", "level": "info", "text": summary})
 

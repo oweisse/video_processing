@@ -4,7 +4,7 @@
   import { api, type Job } from "../lib/api";
   import { links } from "../lib/router.svelte";
   import Icon from "./Icon.svelte";
-  import { openLiveRevampPreview, reportError, store } from "../lib/state.svelte";
+  import { openAnchorReview, openLiveRevampPreview, reportError, store } from "../lib/state.svelte";
   import { formatDuration } from "../lib/time";
 
   let { filter }: { filter?: (j: Job) => boolean } = $props();
@@ -161,7 +161,9 @@
           {/if}
           <button class="small" onclick={() => api.retry(j.id).catch(reportError)}>Run again</button>
         {/if}
-        {#if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "revamp_video" || j.type === "anchor_faces") && j.result?.output}
+        {#if j.state === "done" && j.type === "anchor_faces_analyze" && j.meta?.base_revamp_id}
+          <button class="small primary" onclick={() => openAnchorReview(String(j.meta.base_revamp_id))}>Review matches…</button>
+        {:else if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "revamp_video" || j.type === "anchor_faces") && j.result?.output}
           <button class="small" onclick={() => api.reveal(j.result!.output).catch(reportError)}>Reveal</button>
         {:else if j.state === "done" && outputName(j) && j.type !== "anchor_faces_analyze" && j.type !== "anchor_faces"}
           <a href={links.output(outputName(j)!)}><button class="small primary">Compare</button></a>
@@ -177,8 +179,12 @@
           {#if f !== null}<span class="mono ok">{Math.round(f * 100)}%</span>{/if}
           {#if j.candidates}<span class="dim">tuning {j.candidates.window}: candidate {j.candidates.done}/{j.candidates.total}</span>{/if}
           <span class="spacer"></span>
-          {#if j.progress?.eta_sec != null}<span class="faint">ETA {formatDuration(j.progress.eta_sec)}</span>{/if}
-          {#if j.progress?.speed}<span class="faint">{j.progress.speed}</span>{/if}
+          {#if j.progress?.eta_sec != null && j.progress.eta_sec > 1}<span class="faint">ETA {formatDuration(j.progress.eta_sec)}</span>{/if}
+          {#if j.progress?.prefix && j.progress.prefix !== j.progress.speed}
+            <span class="faint">{j.progress.prefix}</span>
+          {:else if j.progress?.speed}
+            <span class="faint">{j.progress.speed}</span>
+          {/if}
         </div>
         <progress class:indeterminate={f === null} max="1" value={f ?? undefined}></progress>
         {#if j.type === "revamp_video"}
