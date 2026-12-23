@@ -7,7 +7,7 @@
   import { adjacentSceneCut, filterCuts, sceneBoundsAt, type SceneSensitivity } from "../lib/scenes";
   import ExportDialog from "../edit/ExportDialog.svelte";
   import RevampVideoDialog from "../edit/RevampVideoDialog.svelte";
-  import RevampCompareDialog from "../edit/RevampCompareDialog.svelte";
+  import RevampCompareDialog, { type CompareCleanedAudio } from "../edit/RevampCompareDialog.svelte";
   import AnchorFacesDialog from "../edit/AnchorFacesDialog.svelte";
   import { audioContext } from "../lib/audio";
   import { STREAM_AFTER } from "../lib/voices";
@@ -622,6 +622,36 @@
       srcVideo?.pause();
     }
   });
+  function cleanedAudioForCompare(s: Source | null, clip: Clip | null, a: number, b: number): CompareCleanedAudio | null {
+    if (clip) {
+      if (clip.audio?.output && clip.audio.start_sec !== undefined) {
+        const out = findOutput(clip.audio.output)?.output;
+        const dur = clip.audio.duration_sec ?? out?.window?.actual_duration_sec ?? (clip.out_sec - clip.in_sec);
+        const lbl = out ? versionName(out) : clip.audio.output;
+        return {
+          label: lbl,
+          url: media.outputAudio(clip.audio.output),
+          startSec: clip.audio.start_sec,
+          endSec: clip.audio.start_sec + dur,
+        };
+      }
+      return null;
+    }
+    if (soundChoice === null) return null; // User explicitly selected "original sound"
+    const toAudio = (o: Output | null | undefined): CompareCleanedAudio | null => {
+      const w = o?.window;
+      if (!o || !w || w.actual_duration_sec == null) return null;
+      const start = w.actual_start_sec;
+      const end = start + w.actual_duration_sec;
+      if (Math.min(end, b) - Math.max(start, a) <= 0.1) return null;
+      return { label: versionName(o), url: media.outputAudio(o.file), startSec: start, endSec: end };
+    };
+    return (
+      toAudio(markSound) ??
+      toAudio(hearing ? findOutput(hearing)?.output : null) ??
+      toAudio(s ? coveringOutputs(s, a, b)[0] : null)
+    );
+  }
   function overlappingRevamps(s: Source | null, a: number, b: number): VideoRevamp[] {
     if (!s?.revamps?.length) return [];
     return s.revamps
@@ -1972,10 +2002,14 @@
 {#if comparingRevamp}
   {@const cmp = comparingRevamp}
   {@const cmpClip = cmp.clipId ? project?.tracks.video.find((x) => x.id === cmp.clipId) ?? null : null}
+  {@const cmpRangeA = cmp.range?.a ?? cmp.revamp.start_sec}
+  {@const cmpRangeB = cmp.range?.b ?? cmp.revamp.end_sec}
+  {@const cmpCleanedAudio = cleanedAudioForCompare(sourceById(cmp.sourceId) ?? null, cmpClip, cmpRangeA, cmpRangeB)}
   <RevampCompareDialog
     versions={cmp.versions}
     initialRight={cmp.revamp}
     sourceId={cmp.sourceId}
+    cleanedAudio={cmpCleanedAudio}
     activeRevampId={cmpClip ? (cmpClip.video?.revamp_id ?? null) : undefined}
     modeLabel={cmpClip ? "clip" : "stretch"}
     onclose={() => (comparingRevamp = null)}

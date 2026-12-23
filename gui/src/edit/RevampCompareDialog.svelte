@@ -12,11 +12,19 @@
   type ViewMode = "side_by_side" | "left" | "right";
   const ORIG = "__original";
 
+  export interface CompareCleanedAudio {
+    label: string;
+    url: string;
+    startSec: number;
+    endSec: number;
+  }
+
   let {
     versions,
     initialRight,
     initialLeft = null,
     sourceId,
+    cleanedAudio = null,
     activeRevampId = undefined,
     modeLabel = "clip",
     previewOnly = false,
@@ -31,6 +39,8 @@
     initialRight: VideoRevamp;
     initialLeft?: VideoRevamp | null;
     sourceId: string;
+    /** Optional selected cleaned voice track; plays in sync instead of original audio when enabled. */
+    cleanedAudio?: CompareCleanedAudio | null;
     /** When inspecting an output clip: revamp.id if using a revamp, null if using original; undefined from Source. */
     activeRevampId?: string | null;
     modeLabel?: "clip" | "stretch";
@@ -48,6 +58,7 @@
   let singleEl = $state<HTMLVideoElement | null>(null);
   let leftEl = $state<HTMLVideoElement | null>(null);
   let rightEl = $state<HTMLVideoElement | null>(null);
+  let cleanAudioEl = $state<HTMLAudioElement | null>(null);
 
   // Deduplicate versions while ensuring initialRight is always included.
   const allVersions = $derived.by(() => {
@@ -61,6 +72,7 @@
   let rightId = $state<string>(untrack(() => initialRight.id));
   let view = $state<ViewMode>("side_by_side");
   let soundOn = $state(true);
+  let useCleanedAudio = $state(untrack(() => !!cleanedAudio));
   let playing = $state(false);
   let localTime = $state(0);
 
@@ -177,14 +189,47 @@
     }
   });
 
-  // Drift-lock rightVideo to leftVideo in dual side-by-side mode.
+  // Drift-lock rightVideo to leftVideo (in dual mode) and cleaned voice audio (in both single and dual mode).
   let raf = 0;
+  function syncCleanedAudio(curLocal: number, masterPlaying: boolean) {
+    const ca = cleanedAudio;
+    const a = cleanAudioEl;
+    const curSrc = windowRange.start + curLocal;
+    const insideClean = !!(ca && a && useCleanedAudio && curSrc >= ca.startSec && curSrc < ca.endSec - 0.03);
+    const muteVideo = !soundOn || insideClean;
+    if (singleEl && singleEl.muted !== muteVideo) singleEl.muted = muteVideo;
+    if (leftEl && leftEl.muted !== muteVideo) leftEl.muted = muteVideo;
+    if (rightEl && !rightEl.muted) rightEl.muted = true;
+    if (!ca || !a) return;
+    const expected = Math.max(0, curSrc - ca.startSec);
+    if (!soundOn || !insideClean || !masterPlaying) {
+      if (!a.paused) a.pause();
+      if (insideClean && !a.seeking && a.readyState >= 1 && Math.abs(a.currentTime - expected) > 0.05) {
+        a.currentTime = expected;
+      }
+      return;
+    }
+    if (a.paused) {
+      if (a.readyState >= 1) {
+        a.currentTime = expected;
+        void a.play().catch(() => {});
+      }
+      return;
+    }
+    if (a.seeking || a.readyState < 2) return;
+    const drift = a.currentTime - expected;
+    if (Math.abs(drift) > 0.25) a.currentTime = expected;
+    const rate = Math.abs(drift) < 0.06 ? 1 : Math.max(0.97, Math.min(1.03, 1 - drift / 2));
+    if (a.playbackRate !== rate) a.playbackRate = rate;
+  }
+
   function syncLoop() {
     if (useDualSync && leftEl && rightEl) {
       const lRel = leftEl.currentTime - leftSpec.offset;
       if (playing && lRel >= duration - 0.03) {
         leftEl.pause();
         rightEl.pause();
+        cleanAudioEl?.pause();
         playing = false;
         localTime = duration;
       } else {
@@ -199,18 +244,26 @@
         if (playing && rightEl.paused && rightEl.readyState >= 2) void rightEl.play().catch(() => {});
         if (!playing && !rightEl.paused) rightEl.pause();
       }
+      syncCleanedAudio(localTime, playing && !leftEl.paused);
+    } else if (singleEl) {
+      const sRel = Math.max(0, Math.min(duration, singleEl.currentTime - singleSpec.offset));
+      syncCleanedAudio(sRel, !singleEl.paused);
     }
     raf = requestAnimationFrame(syncLoop);
   }
   onMount(() => { raf = requestAnimationFrame(syncLoop); });
-  onDestroy(() => cancelAnimationFrame(raf));
+  onDestroy(() => {
+    cancelAnimationFrame(raf);
+    cleanAudioEl?.pause();
+  });
 
   // Keep mute states updated cleanly (in dual mode only Left outputs sound so audio never doubles).
   $effect(() => {
-    const mute = !soundOn;
-    if (singleEl) singleEl.muted = mute;
-    if (leftEl) leftEl.muted = mute;
-    if (rightEl) rightEl.muted = true;
+    void soundOn;
+    void useCleanedAudio;
+    void cleanedAudio;
+    const masterPlaying = useDualSync ? (playing && !!leftEl && !leftEl.paused) : (!!singleEl && !singleEl.paused);
+    syncCleanedAudio(localTime, masterPlaying);
   });
 
   let pendingSeek = 0;
@@ -221,6 +274,7 @@
     singleEl?.pause();
     leftEl?.pause();
     rightEl?.pause();
+    cleanAudioEl?.pause();
     playing = false;
     fn();
   }
@@ -235,17 +289,25 @@
     }
   }
 
+  function isInsideCleaned(curLocal: number): boolean {
+    const ca = cleanedAudio;
+    if (!ca || !useCleanedAudio) return false;
+    const curSrc = windowRange.start + curLocal;
+    return curSrc >= ca.startSec && curSrc < ca.endSec - 0.03;
+  }
+
   function onSingleLoaded() {
     if (!singleEl) return;
-    singleEl.muted = !soundOn;
+    singleEl.muted = !soundOn || isInsideCleaned(pendingSeek);
     const shouldPlay = resumeAfterChange;
     resumeAfterChange = false;
     applyPending(singleEl, singleSpec.offset, shouldPlay);
+    syncCleanedAudio(localTime, shouldPlay);
   }
 
   function onDualLoaded() {
     if (!leftEl || !rightEl) return;
-    leftEl.muted = !soundOn;
+    leftEl.muted = !soundOn || isInsideCleaned(pendingSeek);
     rightEl.muted = true;
     const shouldPlay = resumeAfterChange;
     if (leftEl.readyState >= 1) leftEl.currentTime = leftSpec.offset + Math.max(0, Math.min(duration, pendingSeek));
@@ -255,6 +317,7 @@
       playing = true;
       void leftEl.play().catch(() => {});
       void rightEl.play().catch(() => {});
+      syncCleanedAudio(localTime, true);
     }
   }
 
@@ -276,21 +339,27 @@
       if (playing) {
         leftEl.pause();
         rightEl.pause();
+        cleanAudioEl?.pause();
         playing = false;
       } else {
         if (localTime >= duration - 0.05) seekTo(0);
         playing = true;
+        leftEl.muted = !soundOn || isInsideCleaned(localTime);
         void leftEl.play().catch(() => {});
         void rightEl.play().catch(() => {});
+        syncCleanedAudio(localTime, true);
       }
       return;
     }
     if (!singleEl) return;
     if (singleEl.paused) {
       if (localTime >= duration - 0.05) seekTo(0);
+      singleEl.muted = !soundOn || isInsideCleaned(localTime);
       void singleEl.play().catch(() => {});
+      syncCleanedAudio(localTime, true);
     } else {
       singleEl.pause();
+      cleanAudioEl?.pause();
     }
   }
 
@@ -303,6 +372,12 @@
       if (rightEl) rightEl.currentTime = rightSpec.offset + clamped;
     } else if (singleEl) {
       singleEl.currentTime = singleSpec.offset + clamped;
+    }
+    if (cleanAudioEl && cleanedAudio && cleanAudioEl.readyState >= 1) {
+      const curSrc = windowRange.start + clamped;
+      if (curSrc >= cleanedAudio.startSec && curSrc < cleanedAudio.endSec) {
+        cleanAudioEl.currentTime = curSrc - cleanedAudio.startSec;
+      }
     }
   }
 
@@ -359,6 +434,7 @@
     singleEl?.pause();
     leftEl?.pause();
     rightEl?.pause();
+    cleanAudioEl?.pause();
     if (dialogEl) dialogEl.returnValue = "";
     onclose();
   }
@@ -425,11 +501,30 @@
                 onclick={() => preserveAndSwitch(() => (view = "right"))}>Right only</button>
       </div>
 
+      {#if cleanedAudio}
+        <div class="seg row" role="group" aria-label="Soundtrack source">
+          <button type="button" class:on={useCleanedAudio} aria-pressed={useCleanedAudio}
+                  onclick={() => { useCleanedAudio = true; soundOn = true; }}
+                  title="Hear the selected cleaned voice ({cleanedAudio.label})">
+            Cleaned · {cleanedAudio.label}
+          </button>
+          <button type="button" class:on={!useCleanedAudio} aria-pressed={!useCleanedAudio}
+                  onclick={() => { useCleanedAudio = false; soundOn = true; }}
+                  title="Hear the original uncleaned video sound">
+            Original sound
+          </button>
+        </div>
+      {/if}
+
       <button type="button" class="sound-btn" class:muted={!soundOn} aria-pressed={soundOn}
               onclick={() => (soundOn = !soundOn)} title="Toggle sound (M)">
         {soundOn ? "🔊 Sound: On" : "🔇 Sound: Muted"}
       </button>
     </div>
+
+    {#if cleanedAudio}
+      <audio bind:this={cleanAudioEl} src={cleanedAudio.url} preload="auto"></audio>
+    {/if}
 
     {#if previewOnly || rightRevamp?.status === "in_progress"}
       {@const liveR = rightRevamp ?? initialRight}
@@ -472,7 +567,7 @@
             src={leftSpec.url}
             preload="auto"
             playsinline
-            muted={!soundOn}
+            muted={!soundOn || isInsideCleaned(localTime)}
             onclick={togglePlay}
             onloadedmetadata={onDualLoaded}
             onplay={() => (playing = true)}
@@ -503,7 +598,7 @@
             src={singleSpec.url}
             preload="auto"
             playsinline
-            muted={!soundOn}
+            muted={!soundOn || isInsideCleaned(localTime)}
             onclick={togglePlay}
             onloadedmetadata={onSingleLoaded}
             ontimeupdate={onSingleTimeUpdate}
