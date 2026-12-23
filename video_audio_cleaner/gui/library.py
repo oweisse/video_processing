@@ -210,7 +210,8 @@ def scan(output_dir, extra_sources=()):
         if path not in sources:
             exists = os.path.exists(path)
             sources[path] = {"id": path_id(path), "path": path, "name": Path(path).name,
-                             "exists": exists, "outputs": [], "plans": [], "revamps": []}
+                             "exists": exists, "outputs": [], "plans": [], "revamps": [],
+                             "scene_exports": []}
         return sources[path]
 
     with_sidecar = set()
@@ -287,12 +288,33 @@ def scan(output_dir, extra_sources=()):
             "before_after_mtime": int(ba.stat().st_mtime) if ba.is_file() else 0,
         }
         source_for(rec["source_path"])["revamps"].append(item)
+    scene_exports = []
+    scenes_dir = output_dir / "scenes"
+    if scenes_dir.is_dir():
+        for sc_path in sorted(scenes_dir.glob("*.scene.json")):
+            rec = _load_json(sc_path)
+            if not isinstance(rec, dict) or not rec.get("file"):
+                continue
+            mp4 = Path(rec.get("path") or (scenes_dir / rec["file"]))
+            if not mp4.is_file():
+                continue
+            entry = {
+                **rec,
+                "path": str(mp4),
+                "sidecar": str(sc_path),
+                "size": mp4.stat().st_size,
+                "exists": True,
+            }
+            scene_exports.append(entry)
+            if rec.get("source_path"):
+                source_for(rec["source_path"])["scene_exports"].append(entry)
     for path in extra_sources:
         source_for(path)
 
     for s in sources.values():
         s["outputs"].sort(key=lambda o: (o["window"] or {}).get("actual_start_sec") or 0)
         s["revamps"].sort(key=lambda r: r.get("created") or "", reverse=True)
+        s["scene_exports"].sort(key=lambda r: r.get("created") or "", reverse=True)
         kinds = [p["source_kind"] for p in s["plans"]]
         kinds += [o["params"].get("source") for o in s["outputs"] if o["params"].get("source")]
         s["source_kind"] = kinds[-1] if kinds else None
@@ -305,6 +327,7 @@ def scan(output_dir, extra_sources=()):
     return {"output_dir": str(output_dir), "sources": ordered,
             "unknown": sorted(unknown, key=lambda o: o["file"]),
             "exports": sorted(exports, key=lambda o: o["created"] or "", reverse=True),
+            "scene_exports": sorted(scene_exports, key=lambda o: o.get("created") or "", reverse=True),
             "projects": projects.list_projects(output_dir)}
 
 
@@ -453,6 +476,12 @@ class Library:
             for r in s.get("revamps") or []:
                 if r.get("id") == revamp_id:
                     return r
+        return None
+
+    def scene_export(self, scene_id):
+        for se in self.get().get("scene_exports") or []:
+            if se.get("id") == scene_id:
+                return se
         return None
 
     def allowed(self, path):

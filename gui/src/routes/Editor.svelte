@@ -6,6 +6,8 @@
   import { api, ApiError, media, type Output, type SceneCut, type Source, type VideoRevamp } from "../lib/api";
   import { adjacentSceneCut, filterCuts, sceneBoundsAt, type SceneSensitivity } from "../lib/scenes";
   import ExportDialog from "../edit/ExportDialog.svelte";
+  import ExportSceneDialog from "../edit/ExportSceneDialog.svelte";
+  import SceneReviewDialog from "../edit/SceneReviewDialog.svelte";
   import RevampVideoDialog from "../edit/RevampVideoDialog.svelte";
   import RevampCompareDialog, { type CompareCleanedAudio } from "../edit/RevampCompareDialog.svelte";
   import AnchorFacesDialog from "../edit/AnchorFacesDialog.svelte";
@@ -608,6 +610,22 @@
   // Video revamp (FlashVSR v1.1), photo-anchored faces, and side-by-side compare dialogs.
   let revamping = $state<{ source: Source; start: number; end: number; clipIndex: number | null } | null>(null);
   let anchoringRevamp = $state<VideoRevamp | null>(null);
+  let exportingScene = $state<{
+    source: Source;
+    start: number;
+    end: number;
+    initialRevampId: string | null;
+    initialCleanedFile: string | null;
+    initialSubMode?: "none" | "burn" | "soft" | "both";
+    initialSubLang?: "mixed" | "he" | "en" | null;
+  } | null>(null);
+  let sourceSubsFor = $state<{
+    source: Source;
+    start: number;
+    end: number;
+    initialRevampId: string | null;
+    initialCleanedFile: string | null;
+  } | null>(null);
   let comparingRevamp = $state<{
     revamp: VideoRevamp;
     versions: VideoRevamp[];
@@ -617,11 +635,59 @@
   } | null>(null);
   // Both players stop while one of these is open (it has its own player).
   $effect(() => {
-    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || livePreview.current) {
+    if (cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || exportingScene || sourceSubsFor || livePreview.current) {
       program?.pause();
       srcVideo?.pause();
     }
   });
+  function overlappingOutputs(s: Source | null, a: number, b: number): Output[] {
+    if (!s?.outputs?.length) return [];
+    return s.outputs
+      .filter((o) => {
+        if (!o.exists) return false;
+        const w = o.window;
+        if (!w || w.actual_duration_sec == null) return false;
+        const oa = w.actual_start_sec;
+        const ob = oa + w.actual_duration_sec;
+        return Math.min(ob, b) - Math.max(oa, a) > 0.1;
+      })
+      .sort((x, y) => (y.created ?? "").localeCompare(x.created ?? ""));
+  }
+  function defaultCleanedForStretch(s: Source, a: number, b: number): Output | null {
+    if (soundChoice === null) return null;
+    if (markSound) return markSound;
+    const hOut = hearing ? findOutput(hearing)?.output : null;
+    if (hOut?.exists && hOut.window?.actual_duration_sec != null) {
+      const oa = hOut.window.actual_start_sec;
+      const ob = oa + hOut.window.actual_duration_sec;
+      if (Math.min(ob, b) - Math.max(oa, a) > 0.1) return hOut;
+    }
+    return overlappingOutputs(s, a, b)[0] ?? null;
+  }
+  function openExportSceneFor(s: Source, a: number, b: number) {
+    const rev = markVideo ?? overlappingRevamps(s, a, b)[0] ?? null;
+    const initialRev = videoChoice === "__original" && markRevamps.length && !markVideo ? null : (rev?.id ?? null);
+    const cleaned = defaultCleanedForStretch(s, a, b);
+    exportingScene = {
+      source: s,
+      start: a,
+      end: b,
+      initialRevampId: initialRev,
+      initialCleanedFile: cleaned?.file ?? null,
+    };
+  }
+  function openSourceSubtitlesFor(s: Source, a: number, b: number) {
+    const rev = markVideo ?? overlappingRevamps(s, a, b)[0] ?? null;
+    const initialRev = videoChoice === "__original" && markRevamps.length && !markVideo ? null : (rev?.id ?? null);
+    const cleaned = defaultCleanedForStretch(s, a, b);
+    sourceSubsFor = {
+      source: s,
+      start: a,
+      end: b,
+      initialRevampId: initialRev,
+      initialCleanedFile: cleaned?.file ?? null,
+    };
+  }
   function cleanedAudioForCompare(s: Source | null, clip: Clip | null, a: number, b: number): CompareCleanedAudio | null {
     if (clip) {
       if (clip.audio?.output && clip.audio.start_sec !== undefined) {
@@ -1232,7 +1298,7 @@
     markOut = null;
   }
   function keydown(ev: KeyboardEvent) {
-    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || livePreview.current) return;
+    if (typing(ev) || exporting || !program || cleaning || cleaningBatch || candidatesFor || framing || revamping || comparingRevamp || anchoringRevamp || exportingScene || sourceSubsFor || livePreview.current) return;
     const key = ev.key.toLowerCase();
     const mod = ev.metaKey || ev.ctrlKey;
     let handled = true;
@@ -1420,6 +1486,26 @@
         {/each}
         <button class="small" onclick={cleanStretch} disabled={!src?.exists}
                 title="Clean the sound of the marked stretch (autotune with candidates, as in Enhance)">Clean this stretch…</button>
+        {#if src && markRange}
+          <button class="small" onclick={() => openSourceSubtitlesFor(src, markRange.a, markRange.b)} disabled={!src.exists}
+                  title="Large-screen review of the revamped HD + cleaned voice with live subtitles, and inline subtitle editor (no output timeline needed)">
+            Review &amp; subtitles…
+          </button>
+          <button class="small" onclick={() => openExportSceneFor(src, markRange.a, markRange.b)} disabled={!src.exists}
+                  title="Export just this scene as a share-ready compressed MP4 (WhatsApp, Google Photos, or High Quality) with revamped HD, cleaned voice, and optional burned-in subtitles">
+            Export scene…{#if src.scene_exports?.length} ({src.scene_exports.length}){/if}
+          </button>
+          {#if src.scene_exports?.length}
+            <button class="small" onclick={() => api.reveal(src.scene_exports![0].path).catch(reportError)}
+                    title="Reveal latest exported scene in Finder: {src.scene_exports[0].file}">
+              Reveal export
+            </button>
+            <button class="small" onclick={() => navigator.clipboard?.writeText(src.scene_exports![0].path).then(() => toast(`Copied path: ${src.scene_exports![0].path}`)).catch(reportError)}
+                    title="Copy full file path of latest export to clipboard: {src.scene_exports[0].path}">
+              Copy path
+            </button>
+          {/if}
+        {/if}
         {#if markRevamps.length}
           {@const anchorTarget = (markVideo && markVideo.status !== "partial")
             ? markVideo
@@ -2036,6 +2122,58 @@
       anchoringRevamp = null;
       toast(`Face anchoring started (${job.meta?.est_label ?? "queued"}). Watch progress in Jobs; when done, compare side-by-side and choose your preferred version.`);
     }}
+  />
+{/if}
+{#if exportingScene}
+  {@const es = exportingScene}
+  {@const liveSrc = sourceById(es.source.id) ?? es.source}
+  <Modal title="Export scene · {liveSrc.name}" width="min(720px, 94vw)" onclose={() => (exportingScene = null)}>
+    <ExportSceneDialog
+      source={liveSrc}
+      startSec={es.start}
+      endSec={es.end}
+      initialRevampId={es.initialRevampId}
+      initialCleanedFile={es.initialCleanedFile}
+      initialSubMode={es.initialSubMode ?? "none"}
+      initialSubLang={es.initialSubLang ?? null}
+      revamps={overlappingRevamps(liveSrc, es.start, es.end)}
+      cleanedOutputs={overlappingOutputs(liveSrc, es.start, es.end)}
+      exportedScenes={liveSrc.scene_exports ?? []}
+      onopensubtitles={() => {
+        const cur = es;
+        exportingScene = null;
+        openSourceSubtitlesFor(liveSrc, cur.start, cur.end);
+      }}
+      onclose={() => (exportingScene = null)}
+    />
+  </Modal>
+{/if}
+{#if sourceSubsFor}
+  {@const ss = sourceSubsFor}
+  {@const liveSrc = sourceById(ss.source.id) ?? ss.source}
+  <SceneReviewDialog
+    source={liveSrc}
+    startSec={ss.start}
+    endSec={ss.end}
+    revamps={overlappingRevamps(liveSrc, ss.start, ss.end)}
+    cleanedOutputs={overlappingOutputs(liveSrc, ss.start, ss.end)}
+    initialRevampId={ss.initialRevampId}
+    initialCleanedFile={ss.initialCleanedFile}
+    initialTime={srcTime}
+    onexportscene={(chosen) => {
+      const cur = ss;
+      sourceSubsFor = null;
+      exportingScene = {
+        source: liveSrc,
+        start: cur.start,
+        end: cur.end,
+        initialRevampId: chosen.revampId,
+        initialCleanedFile: chosen.cleanedFile,
+        initialSubMode: chosen.subMode,
+        initialSubLang: chosen.subLang,
+      };
+    }}
+    onclose={() => (sourceSubsFor = null)}
   />
 {/if}
 {#if framingClip && sourceById(framingClip.source)}

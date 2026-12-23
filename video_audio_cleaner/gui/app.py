@@ -98,6 +98,23 @@ class AnchorFacesApplyRequest(BaseModel):
     decisions: dict = Field(default_factory=dict)
 
 
+class ExportSceneRequest(BaseModel):
+    type: Literal["export_scene"]
+    source_id: str
+    start_sec: float = Field(0.0, ge=0)
+    end_sec: float = Field(..., gt=0)
+    title: str = ""
+    preset: Literal["whatsapp", "balanced", "high"] = "whatsapp"
+    codec: Literal["h264", "hevc"] = "h264"
+    max_mb: Optional[float] = Field(None, gt=0)
+    revamp_id: Optional[str] = None
+    cleaned_output: Optional[str] = None
+    subtitle_lang: Optional[Literal["mixed", "en", "he"]] = None
+    subtitle_mode: Literal["none", "burn", "soft", "both"] = "none"
+    normalize_audio: bool = True
+    fade_sec: float = Field(0.3, ge=0.0, le=3.0)
+
+
 def _fmt_window(start, duration):
     end = None if duration is None else start + duration
     return f"{commands.seconds(start)}s" if end is None else \
@@ -650,6 +667,68 @@ def create_app(output_dir=None, dialogs=None):
         lib().rescan()
         return {"ok": True, "trash": str(dest)}
 
+    @app.get("/api/scene-export/estimate")
+    def scene_export_estimate(
+        source_id: str,
+        start_sec: float,
+        end_sec: float,
+        preset: str = "whatsapp",
+        codec: str = "h264",
+        max_mb: Optional[float] = None,
+        revamp_id: Optional[str] = None,
+        cleaned_output: Optional[str] = None,
+    ):
+        from .. import scene_export
+        source = _source(source_id)
+        dur = max(0.5, float(end_sec) - float(start_sec))
+        src_w, src_h, sar = 1280, 720, 1.0
+        rev = lib().revamp(revamp_id) if revamp_id else None
+        if rev:
+            src_w = int(rev.get("width") or 1568)
+            src_h = int(rev.get("height") or 1280)
+            sar = 1.0
+        else:
+            v = (source.get("probe") or {}).get("video") or {}
+            src_w = int(v.get("width") or 1280)
+            src_h = int(v.get("height") or 720)
+            sar = float(v.get("sar") or 1.0)
+        est = scene_export.estimate_scene_export(
+            dur, src_w=src_w, src_h=src_h, sar=sar, preset=preset, codec=codec, max_mb=max_mb,
+        )
+        sub_counts = {
+            lang: len(scene_export.load_stretch_cues(lib().output_dir, source_id, start_sec, end_sec, lang=lang))
+            for lang in ("mixed", "en", "he")
+        }
+        cleaned_cov = 0.0
+        if cleaned_output:
+            out = lib().output(cleaned_output)
+            w = (out or {}).get("window") or {}
+            if out and out.get("exists") and w.get("actual_duration_sec") is not None:
+                ca = float(w.get("actual_start_sec") or 0.0)
+                cb = ca + float(w.get("actual_duration_sec") or 0.0)
+                cleaned_cov = round(max(0.0, min(end_sec, cb) - max(start_sec, ca)), 2)
+        return {
+            **est,
+            "subtitles": sub_counts,
+            "can_burn_subtitles": scene_export.sub_burn.has_native_renderer(),
+            "cleaned_coverage_sec": cleaned_cov,
+        }
+
+    @app.delete("/api/scene-export/{scene_id}")
+    def delete_scene_export(scene_id: str):
+        item = lib().scene_export(scene_id)
+        if item is None:
+            raise HTTPException(404, "Unknown exported scene")
+        trash_root = lib().output_dir / "_trash" / "scenes"
+        trash_root.mkdir(parents=True, exist_ok=True)
+        stamp = int(time.time())
+        for key in ("path", "sidecar"):
+            p = Path(item[key]) if item.get(key) else None
+            if p and p.is_file():
+                shutil.move(str(p), str(trash_root / f"{p.stem}-{stamp}{p.suffix}"))
+        lib().rescan()
+        return {"ok": True, "deleted": scene_id}
+
     # -------------------------------------------------------------- jobs
     def _source(source_id):
         source = lib().source(source_id)
@@ -932,6 +1011,68 @@ def create_app(output_dir=None, dialogs=None):
                     "start_sec": float(base["start_sec"]),
                     "duration_sec": float(base["duration_sec"]),
                     "memory_gb": 6.0,
+                }
+            elif kind == "export_scene":
+                req = ExportSceneRequest(**body)
+                source = _source(req.source_id)
+                dur = float(req.end_sec) - float(req.start_sec)
+                if dur <= 0.1:
+                    raise HTTPException(400, "Scene duration must be greater than 0.1 s")
+                vid_path = None
+                vid_start = 0.0
+                pic_label = "Original video"
+                if req.revamp_id:
+                    rev = lib().revamp(req.revamp_id)
+                    if rev is None or not Path(rev["restored_path"]).is_file():
+                        raise HTTPException(404, f"Revamped video not found: {req.revamp_id}")
+                    vid_path = rev["restored_path"]
+                    vid_start = float(rev.get("start_sec") or 0.0)
+                    prefix = "HD+Faces" if rev.get("anchored_faces") else "Revamped HD"
+                    pic_label = f"{prefix} · {rev.get('preset_label') or rev.get('preset') or 'HD'}"
+                clean_path = None
+                clean_start = 0.0
+                clean_dur = 0.0
+                aud_label = "Original sound"
+                if req.cleaned_output:
+                    out = lib().output(req.cleaned_output)
+                    if out is None or not out.get("exists"):
+                        raise HTTPException(404, f"Cleaned audio not found: {req.cleaned_output}")
+                    w = out.get("window") or {}
+                    clean_path = out["path"]
+                    clean_start = float(w.get("actual_start_sec") or 0.0)
+                    clean_dur = float(w.get("actual_duration_sec") or 0.0)
+                    aud_label = f"Cleaned · {out.get('tag') or out.get('label') or out['file']}"
+                argv = commands.export_scene_argv(
+                    source["path"], out_dir, source["id"], req.start_sec, req.end_sec,
+                    title=req.title,
+                    preset=req.preset,
+                    codec=req.codec,
+                    max_mb=req.max_mb,
+                    revamp_id=req.revamp_id,
+                    video_path=vid_path,
+                    video_start_sec=vid_start,
+                    picture_label=pic_label,
+                    cleaned_audio_path=clean_path,
+                    cleaned_audio_start_sec=clean_start,
+                    cleaned_audio_duration_sec=clean_dur,
+                    audio_label=aud_label,
+                    subtitle_lang=req.subtitle_lang,
+                    subtitle_mode=req.subtitle_mode,
+                    normalize_audio=req.normalize_audio,
+                    fade_sec=req.fade_sec,
+                )
+                lbl = req.title.strip() or f"{source['name']} {_fmt_window(req.start_sec, dur)}"
+                preset_lbl = {"whatsapp": "WhatsApp", "balanced": "Google Photos", "high": "High Quality"}[req.preset]
+                title = f"Export scene · {lbl} ({preset_lbl})"
+                meta = {
+                    "source_id": source["id"],
+                    "type": "export_scene",
+                    "start_sec": req.start_sec,
+                    "end_sec": req.end_sec,
+                    "duration_sec": dur,
+                    "preset": req.preset,
+                    "revamp_id": req.revamp_id,
+                    "memory_gb": memory.LIGHT_JOB_GB,
                 }
             elif kind in ("export", "export_estimate"):
                 name = body.get("project") or ""

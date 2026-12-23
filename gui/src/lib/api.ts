@@ -321,6 +321,68 @@ export interface SourceScenes {
   cuts: SceneCut[];
 }
 
+export interface SceneExportPreset {
+  id: "whatsapp" | "balanced" | "high";
+  label: string;
+  max_height: number | null;
+  crf: number;
+  hevc_crf: number;
+  audio_kbps: number;
+  est_mbps: number;
+  description: string;
+}
+
+export interface SceneExport {
+  id: string;
+  title: string;
+  file: string;
+  path: string;
+  sidecar?: string;
+  source_id: string;
+  source_path: string;
+  source_name: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  preset: "whatsapp" | "balanced" | "high";
+  preset_label: string;
+  codec: "h264" | "hevc";
+  max_mb?: number | null;
+  revamp_id?: string | null;
+  picture_label: string;
+  audio_label: string;
+  cleaned_coverage_sec?: number;
+  subtitle_lang?: "mixed" | "en" | "he" | null;
+  subtitle_mode?: "none" | "burn" | "soft" | "both";
+  subtitle_cues?: number;
+  normalize_audio?: boolean;
+  fade_sec?: number;
+  width: number;
+  height: number;
+  fps?: number;
+  size: number;
+  elapsed_sec?: number;
+  created: string;
+  exists: boolean;
+}
+
+export interface SceneExportEstimate {
+  preset: "whatsapp" | "balanced" | "high";
+  preset_label: string;
+  codec: "h264" | "hevc";
+  width: number;
+  height: number;
+  duration_sec: number;
+  est_bytes: number;
+  est_mb: number;
+  capped: boolean;
+  max_mb: number | null;
+  subtitles: Record<"mixed" | "en" | "he", number>;
+  can_burn_subtitles: boolean;
+  cleaned_coverage_sec: number;
+  presets: SceneExportPreset[];
+}
+
 export interface Source {
   id: string;
   path: string;
@@ -329,6 +391,7 @@ export interface Source {
   outputs: Output[];
   plans: Plan[];
   revamps?: VideoRevamp[];
+  scene_exports?: SceneExport[];
   source_kind: SourceKind | null;
   probe: Probe | null;
   prep?: { proxy: boolean; thumbs: boolean; peaks: boolean };
@@ -406,6 +469,7 @@ export interface Library {
   output_dir: string | null;
   projects?: ProjectSummary[];
   exports?: ExportFile[];
+  scene_exports?: SceneExport[];
   sources: Source[];
   unknown: Output[];
   recent_output_dirs: string[];
@@ -581,6 +645,17 @@ export const api = {
     call<FaceAnalysisReview>("GET", `/api/faces/analysis/${encodeURIComponent(analysis_id)}`),
   revamp: (id: string) => call<VideoRevamp>("GET", `/api/video-revamp/${encodeURIComponent(id)}`),
   deleteRevamp: (id: string) => call<{ ok: boolean; trash: string }>("DELETE", `/api/video-revamp/${encodeURIComponent(id)}`),
+  sceneExportEstimate: (params: {
+    source_id: string;
+    start_sec: number;
+    end_sec: number;
+    preset?: "whatsapp" | "balanced" | "high";
+    codec?: "h264" | "hevc";
+    max_mb?: number | null;
+    revamp_id?: string | null;
+    cleaned_output?: string | null;
+  }) => call<SceneExportEstimate>("GET", `/api/scene-export/estimate?${q(params as any)}`),
+  deleteSceneExport: (id: string) => call<{ ok: boolean; deleted: string }>("DELETE", `/api/scene-export/${encodeURIComponent(id)}`),
 };
 
 export const media = {

@@ -204,7 +204,7 @@ def usage(output_dir, library, project_name=None):
         totals["checkpoints"] += unmatched_orphans
         totals["extra"] += unmatched_orphans
     totals["project_files"] = project_files
-    totals["exported"] = exported
+    totals["exported"] = exported + du(output_dir / "scenes")
     return {
         "project": project_name,
         "videos": rows,

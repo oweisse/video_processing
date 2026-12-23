@@ -163,9 +163,10 @@
         {/if}
         {#if j.state === "done" && j.type === "anchor_faces_analyze" && j.meta?.base_revamp_id}
           <button class="small primary" onclick={() => openAnchorReview(String(j.meta.base_revamp_id))}>Review matches…</button>
-        {:else if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "revamp_video" || j.type === "anchor_faces") && j.result?.output}
+        {:else if (j.state === "done" || (j.type === "revamp_video" && j.result?.output)) && (j.type === "export" || j.type === "export_scene" || j.type === "revamp_video" || j.type === "anchor_faces") && j.result?.output}
           <button class="small" onclick={() => api.reveal(j.result!.output).catch(reportError)}>Reveal</button>
-        {:else if j.state === "done" && outputName(j) && j.type !== "anchor_faces_analyze" && j.type !== "anchor_faces"}
+          <button class="small" onclick={() => copy(j.result!.output)} title="Copy file path: {j.result!.output}">Copy path</button>
+        {:else if j.state === "done" && outputName(j) && j.type !== "anchor_faces_analyze" && j.type !== "anchor_faces" && j.type !== "export_scene"}
           <a href={links.output(outputName(j)!)}><button class="small primary">Compare</button></a>
         {/if}
         {#if j.state !== "running" && j.state !== "queued"}

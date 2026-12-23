@@ -139,6 +139,7 @@ def display(argv):
     import shlex
     names = {"video_audio_cleaner.cli": "clean-audio", "video_audio_cleaner.tune":
              "clean-audio-tune", "video_audio_cleaner.export": "clean-audio-export",
+             "video_audio_cleaner.scene_export": "export-scene",
              "video_audio_cleaner.subtitles_cli": "clean-audio-subtitles",
              "video_audio_cleaner.faces.revamp_cli": "revamp-video",
              "video_audio_cleaner.faces.anchor_cli": "anchor-faces",
@@ -279,3 +280,62 @@ def anchor_faces_apply_argv(output_dir, base_revamp_id, analysis_id, decisions=N
         "--progress", "json",
     ]
     return [faces_python(), "-m", "video_audio_cleaner.faces.anchor_cli", *args]
+
+
+# ------------------------------------------------------------------ single-scene share export
+def export_scene_argv(
+    source_path, output_dir, source_id, start_sec, end_sec,
+    *,
+    title="",
+    preset="whatsapp",
+    codec="h264",
+    max_mb=None,
+    revamp_id=None,
+    video_path=None,
+    video_start_sec=0.0,
+    picture_label="Original video",
+    cleaned_audio_path=None,
+    cleaned_audio_start_sec=0.0,
+    cleaned_audio_duration_sec=0.0,
+    audio_label="Original sound",
+    subtitle_lang=None,
+    subtitle_mode="none",
+    normalize_audio=True,
+    fade_sec=0.3,
+):
+    from .. import scene_export
+    if float(end_sec) <= float(start_sec) + 0.1:
+        raise ValueError("End time must be after start time")
+    args = [
+        str(source_path),
+        "--output_dir", str(output_dir),
+        "--source_id", str(source_id),
+        "--start", seconds(start_sec),
+        "--end", seconds(end_sec),
+        "--preset", preset,
+        "--codec", codec,
+        "--picture_label", str(picture_label or "Original video"),
+        "--audio_label", str(audio_label or "Original sound"),
+        "--subtitle_mode", subtitle_mode,
+        "--normalize_audio" if normalize_audio else "--no-normalize_audio",
+        "--fade_sec", seconds(fade_sec or 0.0),
+        "--progress", "json",
+    ]
+    if title:
+        args += ["--title", str(title).strip()]
+    if max_mb is not None and float(max_mb) > 0:
+        args += ["--max_mb", seconds(max_mb)]
+    if revamp_id:
+        args += ["--revamp_id", str(revamp_id)]
+    if video_path:
+        args += ["--video_path", str(video_path), "--video_start_sec", seconds(video_start_sec)]
+    if cleaned_audio_path:
+        args += [
+            "--cleaned_audio_path", str(cleaned_audio_path),
+            "--cleaned_audio_start_sec", seconds(cleaned_audio_start_sec),
+            "--cleaned_audio_duration_sec", seconds(cleaned_audio_duration_sec),
+        ]
+    if subtitle_lang and subtitle_mode != "none":
+        args += ["--subtitle_lang", str(subtitle_lang)]
+    _check(scene_export.build_parser(), args)
+    return [PYTHON, "-m", "video_audio_cleaner.scene_export", *args]
